@@ -1,0 +1,130 @@
+@echo off
+REM ╔══════════════════════════════════════════════════════════════╗
+REM ║     Ob/Gyn Clinic Management System - Full Installer         ║
+REM ║     Run this on the SERVER machine first, then on clients.   ║
+REM ╚══════════════════════════════════════════════════════════════╝
+
+echo.
+echo ======================================================
+echo  Ob/Gyn Clinic Management System - INSTALLER
+echo ======================================================
+echo.
+
+REM Check Node.js
+node --version >nul 2>&1
+IF %ERRORLEVEL% NEQ 0 (
+    echo [ERROR] Node.js is NOT installed!
+    echo Please download and install Node.js 18+ from:
+    echo   https://nodejs.org/en/download
+    pause
+    exit /b 1
+)
+
+echo [OK] Node.js found: 
+node --version
+echo.
+
+REM Ask role
+echo Which machine is this?
+echo   1. SERVER (main doctor PC or dedicated machine)
+echo   2. CLIENT (receptionist or assistant workstation)
+echo.
+set /p ROLE="Enter 1 or 2: "
+
+IF "%ROLE%"=="1" GOTO INSTALL_SERVER
+IF "%ROLE%"=="2" GOTO INSTALL_CLIENT
+
+echo Invalid choice. Exiting.
+pause
+exit /b 1
+
+REM ─────────────────────────────────────────────
+:INSTALL_SERVER
+REM ─────────────────────────────────────────────
+echo.
+echo [SERVER] Installing server dependencies...
+cd /d "%~dp0server"
+
+IF NOT EXIST ".env" (
+    copy ".env.example" ".env"
+    echo [OK] Created server\.env - Please edit it and set JWT_SECRET!
+)
+
+call npm install
+IF %ERRORLEVEL% NEQ 0 (
+    echo [ERROR] npm install failed for server!
+    pause
+    exit /b 1
+)
+
+echo.
+echo [SERVER] Installing client dependencies...
+cd /d "%~dp0client"
+call npm install
+IF %ERRORLEVEL% NEQ 0 (
+    echo [ERROR] npm install failed for client!
+    pause
+    exit /b 1
+)
+
+echo.
+echo ======================================================
+echo  SERVER INSTALLATION COMPLETE!
+echo ======================================================
+echo.
+echo NEXT STEPS:
+echo  1. Edit server\.env and change JWT_SECRET to a random string
+echo  2. Run: start-server.bat  (to start the API server)
+echo  3. Run: start-client.bat  (to start the web UI on this machine)
+echo  4. Find your IP with: ipconfig
+echo  5. On client machines, set VITE_API_BASE_URL=http://YOUR_IP:3001
+echo.
+echo Default login credentials:
+echo   doctor     / doctor123
+echo   assistant  / assistant123
+echo   reception  / reception123
+echo.
+echo IMPORTANT: Change all passwords after first login!
+echo.
+pause
+GOTO END
+
+REM ─────────────────────────────────────────────
+:INSTALL_CLIENT
+REM ─────────────────────────────────────────────
+echo.
+set /p SERVER_IP="Enter the server IP address (e.g. 192.168.1.100): "
+
+echo.
+echo [CLIENT] Installing client dependencies...
+cd /d "%~dp0client"
+
+REM Create .env for client pointing to server
+echo VITE_API_BASE_URL=http://%SERVER_IP%:3001 > .env
+
+call npm install
+IF %ERRORLEVEL% NEQ 0 (
+    echo [ERROR] npm install failed!
+    pause
+    exit /b 1
+)
+
+echo.
+echo [CLIENT] Building production bundle...
+call npm run build
+IF %ERRORLEVEL% NEQ 0 (
+    echo [ERROR] Build failed!
+    pause
+    exit /b 1
+)
+
+echo.
+echo ======================================================
+echo  CLIENT INSTALLATION COMPLETE!
+echo ======================================================
+echo.
+echo Run start-client.bat to launch the clinic UI.
+echo.
+pause
+
+:END

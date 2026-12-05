@@ -1,0 +1,156 @@
+/**
+ * @file components/layout/Sidebar.jsx
+ * @description Role-aware collapsible sidebar navigation with SaaS clinic branding and dark mode toggle.
+ */
+
+import React, { useState } from 'react';
+import { NavLink, useNavigate } from 'react-router-dom';
+import {
+  Users, Calendar, ClipboardList, Stethoscope, DollarSign,
+  FileText, Activity, ChevronLeft, ChevronRight,
+  Moon, Sun, LogOut, Pill, LayoutDashboard, Settings, CreditCard, ShieldCheck,
+} from 'lucide-react';
+import { cn } from '../../utils/cn';
+import { useAuthStore } from '../../store/authStore';
+
+const NAV_CONFIG = {
+  super_admin: [
+    { path: '/admin', label: 'Platform Overview', icon: ShieldCheck },
+  ],
+  receptionist: [
+    { path: '/reception/dashboard',    label: 'Dashboard',     icon: LayoutDashboard },
+    { path: '/reception/patients',     label: 'Patients',      icon: Users },
+    { path: '/reception/appointments', label: 'Appointments',  icon: Calendar },
+    { path: '/reception/queue',        label: "Today's Queue", icon: ClipboardList },
+    { path: '/reception/financial',    label: 'Financial',     icon: DollarSign },
+  ],
+  assistant_doctor: [
+    { path: '/assistant/queue',    label: 'Triage Queue', icon: ClipboardList },
+    { path: '/assistant/patients', label: 'Patients',     icon: Users },
+  ],
+  main_doctor: [
+    { path: '/doctor/queue',     label: 'My Queue',        icon: ClipboardList },
+    { path: '/doctor/patients',  label: 'Patient Records', icon: Users },
+    { path: '/doctor/drugs',     label: 'Drug Database',   icon: Pill },
+    { path: '/doctor/templates', label: 'Templates',       icon: FileText },
+    { path: '/doctor/reports',   label: 'Reports',         icon: Activity },
+    { path: '/doctor/settings',  label: 'Clinic & Team',   icon: Settings },
+    { path: '/doctor/billing',   label: 'Billing & Plan',  icon: CreditCard },
+  ],
+};
+
+const ROLE_LABELS = {
+  super_admin:      'Platform Admin',
+  receptionist:     'Receptionist',
+  assistant_doctor: 'Assistant Doctor',
+  main_doctor:      'Main Doctor',
+};
+
+export function Sidebar({ isDark, onToggleDark }) {
+  const [collapsed, setCollapsed] = useState(false);
+  const { user, clinic, logout } = useAuthStore();
+  const navigate = useNavigate();
+
+  const navItems = NAV_CONFIG[user?.role] || [];
+
+  const handleLogout = () => {
+    logout();
+    navigate('/login');
+  };
+
+  return (
+    <aside
+      className={cn(
+        'flex flex-col h-full bg-slate-900 text-slate-100 transition-all duration-300 ease-in-out shrink-0',
+        collapsed ? 'w-16' : 'w-60',
+      )}
+    >
+      {/* ── Clinic Branding ───────────────────────────────────── */}
+      <div className={cn('flex items-center gap-3 px-4 py-5 border-b border-slate-700 overflow-hidden', collapsed && 'justify-center px-0')}>
+        <div className="w-8 h-8 shrink-0 rounded-lg bg-primary-500 flex items-center justify-center">
+          <Stethoscope size={18} className="text-white" />
+        </div>
+        {!collapsed && (
+          <div className="truncate">
+            <p className="text-sm font-bold text-white leading-tight truncate">
+              {user?.role === 'super_admin' ? 'SaaS Platform' : (clinic?.name || 'Ob/Gyn Clinic')}
+            </p>
+            <p className="text-xs text-slate-400 leading-tight truncate">
+              {ROLE_LABELS[user?.role]}
+              {clinic?.slug ? ` · ${clinic.slug}` : ''}
+            </p>
+          </div>
+        )}
+      </div>
+
+      {/* ── Navigation Links ──────────────────────────────────── */}
+      <nav className="flex-1 px-2 py-4 space-y-0.5 overflow-y-auto overflow-x-hidden">
+        {navItems.map((item) => {
+          const Icon = item.icon;
+          return (
+            <NavLink
+              key={item.path}
+              to={item.path}
+              end={item.path === '/admin'}
+              title={collapsed ? item.label : undefined}
+              className={({ isActive }) =>
+                cn(
+                  'flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors duration-150',
+                  isActive
+                    ? 'bg-primary-600 text-white'
+                    : 'text-slate-400 hover:bg-slate-800 hover:text-slate-100',
+                  collapsed && 'justify-center px-0',
+                )
+              }
+            >
+              <Icon size={18} className="shrink-0" />
+              {!collapsed && <span className="truncate">{item.label}</span>}
+            </NavLink>
+          );
+        })}
+      </nav>
+
+      {/* ── Bottom Controls ───────────────────────────────────── */}
+      <div className="border-t border-slate-700 px-2 py-3 space-y-1">
+        <button
+          onClick={onToggleDark}
+          title={isDark ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
+          className={cn(
+            'flex items-center gap-3 w-full px-3 py-2.5 rounded-lg text-sm text-slate-400 hover:bg-slate-800 hover:text-slate-100 transition-colors',
+            collapsed && 'justify-center px-0',
+          )}
+        >
+          {isDark ? <Sun size={18} className="shrink-0" /> : <Moon size={18} className="shrink-0" />}
+          {!collapsed && <span>{isDark ? 'Light Mode' : 'Dark Mode'}</span>}
+        </button>
+
+        <button
+          onClick={handleLogout}
+          title="Logout"
+          className={cn(
+            'flex items-center gap-3 w-full px-3 py-2.5 rounded-lg text-sm text-slate-400 hover:bg-red-900/40 hover:text-red-300 transition-colors',
+            collapsed && 'justify-center px-0',
+          )}
+        >
+          <LogOut size={18} className="shrink-0" />
+          {!collapsed && <span>Logout</span>}
+        </button>
+
+        {!collapsed && (
+          <div className="px-3 pt-2 pb-1 border-t border-slate-700 mt-1">
+            <p className="text-xs font-medium text-slate-200 truncate">{user?.full_name}</p>
+            <p className="text-xs text-slate-500 truncate">@{user?.username}</p>
+          </div>
+        )}
+      </div>
+
+      <button
+        onClick={() => setCollapsed(!collapsed)}
+        className="absolute -right-3 top-1/2 -translate-y-1/2 w-6 h-6 bg-slate-700 hover:bg-slate-600 rounded-full flex items-center justify-center text-slate-400 hover:text-white transition-colors shadow z-10"
+        title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+      >
+        {collapsed ? <ChevronRight size={12} /> : <ChevronLeft size={12} />}
+      </button>
+    </aside>
+  );
+}

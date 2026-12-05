@@ -1,0 +1,152 @@
+/**
+ * @file pages/reception/ReceptionDashboard.jsx
+ * @description Reception module dashboard — today's stats, quick registration, and live check-in.
+ */
+
+import React from 'react';
+import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { useNavigate } from 'react-router-dom';
+import toast from 'react-hot-toast';
+import { Calendar, CheckCircle2, DollarSign, Plus, ClipboardList } from 'lucide-react';
+import { api } from '../../api/index';
+import { StatCard } from '../../components/ui/StatCard';
+import { Button } from '../../components/ui/Button';
+import { Badge } from '../../components/ui/Badge';
+import { formatCurrency, getStatusColor, getStatusLabel, getVisitTypeLabel } from '../../utils/formatters';
+import dayjs from 'dayjs';
+
+export default function ReceptionDashboard() {
+  const navigate = useNavigate();
+  const qc = useQueryClient();
+
+  const { data: todayData, isLoading } = useQuery({
+    queryKey: ['appointments', 'today'],
+    queryFn: api.appointments.getToday,
+    refetchInterval: 30_000,
+  });
+
+  const { data: finData } = useQuery({
+    queryKey: ['financial', 'shift-end', dayjs().format('YYYY-MM-DD')],
+    queryFn: () => api.financial.getShiftEndReport(dayjs().format('YYYY-MM-DD')),
+    refetchInterval: 60_000,
+  });
+
+  const checkIn = useMutation({
+    mutationFn: (id) => api.appointments.updateStatus(id, 'checked_in'),
+    onSuccess: () => {
+      toast.success('Patient checked in!');
+      qc.invalidateQueries({ queryKey: ['appointments'] });
+      qc.invalidateQueries({ queryKey: ['queue'] });
+    },
+    onError: (err) => toast.error(err?.response?.data?.message || 'Check-in failed'),
+  });
+
+  const appointments = todayData?.data || [];
+  const fin = finData?.data;
+
+  const completedCount = appointments.filter(a => a.status === 'completed').length;
+  const waitingCount = appointments.filter(a => ['checked_in', 'in_triage', 'ready_for_doctor'].includes(a.status)).length;
+
+  return (
+    <div className="space-y-6 animate-fade-in">
+      <div className="flex items-center justify-between flex-wrap gap-3">
+        <div>
+          <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100">Reception Dashboard</h1>
+          <p className="text-sm text-slate-500 dark:text-slate-400">{dayjs().format('dddd, DD MMMM YYYY')}</p>
+        </div>
+        <div className="flex gap-2">
+          <Button
+            variant="outline" size="sm"
+            leftIcon={<ClipboardList size={15} />}
+            onClick={() => navigate('/reception/queue')}
+          >
+            View Queue
+          </Button>
+          <Button
+            size="sm"
+            leftIcon={<Plus size={15} />}
+            onClick={() => navigate('/reception/patients/new')}
+          >
+            New Patient
+          </Button>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <StatCard
+          title="Today's Appointments"
+          value={appointments.length}
+          icon={<Calendar size={20} />}
+          iconBg="bg-blue-50 dark:bg-blue-900/30"
+          iconColor="text-blue-600 dark:text-blue-400"
+        />
+        <StatCard
+          title="Currently Waiting"
+          value={waitingCount}
+          icon={<ClipboardList size={20} />}
+          iconBg="bg-amber-50 dark:bg-amber-900/30"
+          iconColor="text-amber-600 dark:text-amber-400"
+        />
+        <StatCard
+          title="Completed Today"
+          value={completedCount}
+          icon={<CheckCircle2 size={20} />}
+          iconBg="bg-green-50 dark:bg-green-900/30"
+          iconColor="text-green-600 dark:text-green-400"
+        />
+        <StatCard
+          title="Cash Collected"
+          value={formatCurrency(fin?.financial?.cash_collected || 0)}
+          icon={<DollarSign size={20} />}
+          iconBg="bg-primary-50 dark:bg-primary-900/30"
+          iconColor="text-primary-600 dark:text-primary-400"
+          subtitle={`Net: ${formatCurrency(fin?.financial?.net_cash_in_drawer || 0)}`}
+        />
+      </div>
+
+      <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700">
+        <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-700 flex items-center justify-between">
+          <h2 className="font-semibold text-slate-900 dark:text-slate-100">Today's Appointments</h2>
+          <Button variant="ghost" size="sm" onClick={() => navigate('/reception/appointments')}>
+            Book New
+          </Button>
+        </div>
+        {isLoading ? (
+          <div className="flex items-center justify-center h-32 text-slate-400 text-sm">Loading...</div>
+        ) : appointments.length === 0 ? (
+          <div className="flex flex-col items-center justify-center h-32 text-slate-400">
+            <Calendar size={32} className="mb-2 opacity-40" />
+            <p className="text-sm">No appointments today</p>
+          </div>
+        ) : (
+          <div className="divide-y divide-slate-100 dark:divide-slate-800">
+            {appointments.map((appt) => (
+              <div key={appt.id} className="flex items-center gap-4 px-5 py-3 hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors">
+                <div className="w-12 text-center shrink-0">
+                  <p className="text-sm font-bold text-slate-700 dark:text-slate-300">{appt.appointment_time || '—'}</p>
+                </div>
+                <div className="flex-1 min-w-0">
+                  <p className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">{appt.patient_name}</p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">{appt.patient_code} · {getVisitTypeLabel(appt.visit_type)}</p>
+                </div>
+                <Badge className={getStatusColor(appt.status)} dot>
+                  {getStatusLabel(appt.status)}
+                </Badge>
+                {appt.status === 'booked' && (
+                  <Button
+                    size="xs"
+                    variant="success"
+                    loading={checkIn.isPending}
+                    onClick={() => checkIn.mutate(appt.id)}
+                  >
+                    Check In
+                  </Button>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
