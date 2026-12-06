@@ -12,11 +12,13 @@ const {
   authenticateToken,
   requireRole,
   requireTenant,
+  requireClinicFeature,
   requireActiveSubscription,
+  auditLog,
 } = require('../middleware/auth');
 
 const router = express.Router();
-router.use(authenticateToken, requireTenant);
+router.use(authenticateToken, requireTenant, requireClinicFeature('drugs'));
 
 /**
  * @route GET /api/v1/drugs
@@ -32,7 +34,9 @@ router.get('/', [
 
     let sql = `
       SELECT d.id, d.clinic_id, d.trade_name, d.generic_name, d.category, d.strength, d.form,
-             d.manufacturer, d.is_custom, d.default_dosage, d.default_frequency, d.default_duration,
+             d.manufacturer, d.is_custom, d.trade_name_ar,
+             d.default_dosage, d.default_frequency, d.default_duration,
+             d.default_dosage_ar, d.default_frequency_ar, d.default_duration_ar, d.default_instructions_ar,
              d.created_at,
              CASE WHEN cdf.clinic_id IS NOT NULL THEN 1 ELSE 0 END AS is_favorite
       FROM drugs d
@@ -42,8 +46,8 @@ router.get('/', [
     const params = [req.clinicId, req.clinicId];
 
     if (search) {
-      sql += ` AND (d.trade_name LIKE ? OR d.generic_name LIKE ?)`;
-      params.push(`%${search}%`, `%${search}%`);
+      sql += ` AND (d.trade_name LIKE ? OR d.generic_name LIKE ? OR d.trade_name_ar LIKE ?)`;
+      params.push(`%${search}%`, `%${search}%`, `%${search}%`);
     }
     if (category) {
       sql += ` AND d.category = ?`;
@@ -98,6 +102,11 @@ router.get('/categories', (req, res, next) => {
 router.post('/', requireRole('main_doctor'), requireActiveSubscription, [
   body('trade_name').trim().notEmpty().withMessage('Trade name required'),
   body('category').isIn(['obstetric', 'gynecologic', 'supplement', 'analgesic', 'antibiotic', 'other']),
+  body('trade_name_ar').optional({ checkFalsy: true }).isString().trim().isLength({ max: 120 }),
+  body('default_dosage_ar').optional({ checkFalsy: true }).isString().trim().isLength({ max: 300 }),
+  body('default_frequency_ar').optional({ checkFalsy: true }).isString().trim().isLength({ max: 300 }),
+  body('default_duration_ar').optional({ checkFalsy: true }).isString().trim().isLength({ max: 300 }),
+  body('default_instructions_ar').optional({ checkFalsy: true }).isString().trim().isLength({ max: 1000 }),
 ], (req, res, next) => {
   try {
     const errors = validationResult(req);
@@ -107,18 +116,22 @@ router.post('/', requireRole('main_doctor'), requireActiveSubscription, [
     const {
       trade_name, generic_name, category, strength, form,
       manufacturer, default_dosage, default_frequency, default_duration, is_favorite,
+      trade_name_ar, default_dosage_ar, default_frequency_ar, default_duration_ar, default_instructions_ar,
     } = req.body;
 
     const result = db.prepare(`
       INSERT INTO drugs (
         clinic_id, trade_name, generic_name, category, strength, form,
-        manufacturer, default_dosage, default_frequency, default_duration, is_custom
+        manufacturer, default_dosage, default_frequency, default_duration, is_custom,
+        trade_name_ar, default_dosage_ar, default_frequency_ar, default_duration_ar, default_instructions_ar
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
     `).run(
       req.clinicId, trade_name, generic_name || null, category,
       strength || null, form || null, manufacturer || null,
-      default_dosage || null, default_frequency || null, default_duration || null
+      default_dosage || null, default_frequency || null, default_duration || null,
+      trade_name_ar || null, default_dosage_ar || null, default_frequency_ar || null,
+      default_duration_ar || null, default_instructions_ar || null
     );
 
     if (is_favorite) {
@@ -126,7 +139,38 @@ router.post('/', requireRole('main_doctor'), requireActiveSubscription, [
     }
 
     const drug = db.prepare('SELECT * FROM drugs WHERE id = ?').get(result.lastInsertRowid);
+    auditLog({ clinicId: req.clinicId, userId: req.user.id, action: 'CREATE_DRUG', entityType: 'drug', entityId: result.lastInsertRowid, details: JSON.stringify({ category }), ipAddress: req.ip });
     res.status(201).json({ success: true, message: 'Drug added.', data: { ...drug, is_favorite: is_favorite ? 1 : 0 } });
+  } catch (err) { next(err); }
+});
+
+router.put('/:id', requireRole('main_doctor'), requireActiveSubscription, [
+  param('id').isInt().toInt(),
+  body('trade_name').trim().notEmpty().withMessage('Trade name required'),
+  body('category').isIn(['obstetric', 'gynecologic', 'supplement', 'analgesic', 'antibiotic', 'other']),
+  body('trade_name_ar').optional({ checkFalsy: true }).isString().trim().isLength({ max: 120 }),
+  body('default_dosage_ar').optional({ checkFalsy: true }).isString().trim().isLength({ max: 300 }),
+  body('default_frequency_ar').optional({ checkFalsy: true }).isString().trim().isLength({ max: 300 }),
+  body('default_duration_ar').optional({ checkFalsy: true }).isString().trim().isLength({ max: 300 }),
+  body('default_instructions_ar').optional({ checkFalsy: true }).isString().trim().isLength({ max: 1000 }),
+], (req, res, next) => {
+  try {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) return res.status(400).json({ success: false, errors: errors.array() });
+    const db = getDb();
+    const current = db.prepare('SELECT id FROM drugs WHERE id = ? AND clinic_id = ? AND is_custom = 1').get(req.params.id, req.clinicId);
+    if (!current) return res.status(404).json({ success: false, message: 'Custom clinic drug not found.' });
+    const values = req.body;
+    db.prepare(`UPDATE drugs SET trade_name = ?, generic_name = ?, category = ?, strength = ?, form = ?, manufacturer = ?,
+      default_dosage = ?, default_frequency = ?, default_duration = ?, trade_name_ar = ?, default_dosage_ar = ?,
+      default_frequency_ar = ?, default_duration_ar = ?, default_instructions_ar = ? WHERE id = ? AND clinic_id = ?`)
+      .run(values.trade_name, values.generic_name || null, values.category, values.strength || null, values.form || null,
+        values.manufacturer || null, values.default_dosage || null, values.default_frequency || null, values.default_duration || null,
+        values.trade_name_ar || null, values.default_dosage_ar || null, values.default_frequency_ar || null,
+        values.default_duration_ar || null, values.default_instructions_ar || null, req.params.id, req.clinicId);
+    const drug = db.prepare('SELECT * FROM drugs WHERE id = ? AND clinic_id = ?').get(req.params.id, req.clinicId);
+    auditLog({ clinicId: req.clinicId, userId: req.user.id, action: 'UPDATE_DRUG', entityType: 'drug', entityId: req.params.id, details: JSON.stringify({ category: drug.category }), ipAddress: req.ip });
+    res.json({ success: true, message: 'Drug updated.', data: drug });
   } catch (err) { next(err); }
 });
 
@@ -150,6 +194,8 @@ router.put('/:id/favorite', requireRole('main_doctor'), [param('id').isInt().toI
       db.prepare('INSERT INTO clinic_drug_favorites (clinic_id, drug_id) VALUES (?, ?)').run(req.clinicId, req.params.id);
       newFavorite = 1;
     }
+
+    auditLog({ clinicId: req.clinicId, userId: req.user.id, action: 'TOGGLE_DRUG_FAVORITE', entityType: 'drug', entityId: req.params.id, details: JSON.stringify({ is_favorite: newFavorite }), ipAddress: req.ip });
 
     res.json({
       success: true,

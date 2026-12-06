@@ -40,7 +40,7 @@ The **Ob/Gyn Clinic Management System** is a locally-hosted, multi-user Electron
 | **e-Prescription** | Drug database, prescription generation, A4/A5 print layout |
 | **Financial Recording** | Per-visit payment recording, shift-end reconciliation, daily/weekly/monthly reports |
 | **Audit Logging** | Immutable audit trail of all data changes, user actions |
-| **Backup** | Automated daily backup with 30-day retention |
+| **Backup** | Daily consistent SQLite snapshot plus uploads archive; keeps the 30 newest ZIPs |
 
 ### Design Philosophy
 
@@ -143,7 +143,7 @@ flowchart TD
 | **Express API Server** | Handles all REST API calls, enforces authentication/authorization, performs all database queries, manages file uploads |
 | **SQLite Database** | Single-file relational database storing all structured clinical and administrative data |
 | **File Storage** | Organized directory tree storing uploaded ultrasound images (JPEG/PNG/DICOM-lite) |
-| **Backup Service** | node-cron job that runs at 02:00 daily, creating a SQLite hot backup + ZIP of uploads |
+| **Backup Service** | node-cron job at midnight in the configured clinic timezone, creating a SQLite online snapshot plus uploads archive |
 
 ---
 
@@ -705,46 +705,31 @@ server/uploads/ultrasound/2026/10/patient_00423/1728384000_usg_28weeks_anterior.
 
 ### 10.1 Automated Daily Backup
 
-A `node-cron` job runs inside the API server process at **02:00 AM daily** and performs:
-
-1. **SQLite Hot Backup**: Uses SQLite's built-in `VACUUM INTO` or `.backup` API to create a consistent snapshot without locking the live database
-2. **Upload Archive**: ZIPs the `/uploads/` directory
-3. **Combined Archive**: Creates `backup_YYYY-MM-DD.zip` containing both the DB snapshot and uploads ZIP
-4. **Retention**: Deletes backups older than **30 days** automatically
-
-```javascript
-// Backup runs at 02:00 every day
-cron.schedule('0 2 * * *', () => {
-  runBackup();
-});
-```
+The API schedules the backup at **midnight** in `CLINIC_TIMEZONE` (default `Africa/Cairo`). It uses better-sqlite3's online backup API to create a consistent snapshot that includes committed WAL data, then writes that snapshot and the uploads directory into one ZIP. The 30 newest ZIP archives are kept.
 
 ### 10.2 Backup File Location
 
 ```
 server/
 └── backups/
-    ├── backup_2026-10-01.zip
-    ├── backup_2026-10-02.zip
-    ├── ...
-    └── backup_2026-10-08.zip  ← Latest
+    └── clinic_backup_YYYY-MM-DD_HH-mm-ss-SSS.zip
 ```
 
 ### 10.3 Backup Contents
 
 ```
-backup_2026-10-08.zip
-├── clinic_snapshot_2026-10-08.db    ← SQLite snapshot
-└── uploads_2026-10-08.zip           ← All uploaded files
+clinic_backup_YYYY-MM-DD_HH-mm-ss-SSS.zip
+├── clinic.db    ← consistent SQLite snapshot
+└── uploads/     ← uploaded files
 ```
 
 ### 10.4 Manual Backup Command
 
 ```powershell
 # From the server directory
-node src/scripts/backup.js --manual
+node src/utils/backup.js
 
-# Creates: backups/backup_MANUAL_2026-10-08T14-30-00.zip
+# Creates: backups/clinic_backup_YYYY-MM-DD_HH-mm-ss-SSS.zip
 ```
 
 ### 10.5 Restore Procedure
@@ -754,11 +739,11 @@ node src/scripts/backup.js --manual
 nssm stop ClinicAPI
 
 # 2. Restore database
-Expand-Archive -Path "backups\backup_2026-10-08.zip" -DestinationPath "restore_temp\"
-Copy-Item "restore_temp\clinic_snapshot_2026-10-08.db" -Destination "data\clinic.db" -Force
+Expand-Archive -Path "backups\clinic_backup_YYYY-MM-DD_HH-mm-ss-SSS.zip" -DestinationPath "restore_temp\"
+Copy-Item "restore_temp\clinic.db" -Destination "data\clinic.db" -Force
 
 # 3. Restore uploads
-Expand-Archive -Path "restore_temp\uploads_2026-10-08.zip" -DestinationPath "uploads\" -Force
+Copy-Item "restore_temp\uploads\*" -Destination "uploads\" -Recurse -Force
 
 # 4. Restart server
 nssm start ClinicAPI

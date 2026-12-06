@@ -11,12 +11,18 @@ import { api } from '../../api/index';
 import { StatCard } from '../../components/ui/StatCard';
 import { Input } from '../../components/ui/Input';
 import { formatCurrency, getVisitTypeLabel } from '../../utils/formatters';
+import { useAuthStore } from '../../store/authStore';
+import { clinicDate } from '../../utils/clinicTime';
 import dayjs from 'dayjs';
+import { useLanguage } from '../../utils/LanguageContext';
 
 export default function DoctorReports() {
+  const { t } = useLanguage();
+  const { clinic } = useAuthStore();
+  const today = clinicDate(clinic?.timezone);
   const [period, setPeriod] = useState('weekly');
-  const [date, setDate] = useState(dayjs().format('YYYY-MM-DD'));
-  const [month, setMonth] = useState(dayjs().format('YYYY-MM'));
+  const [date, setDate] = useState(today);
+  const [month, setMonth] = useState(today.slice(0, 7));
 
   const { data: dailyData } = useQuery({
     queryKey: ['financial', 'daily', date],
@@ -52,8 +58,8 @@ export default function DoctorReports() {
     <div className="space-y-5 animate-fade-in">
       <div className="flex items-center justify-between flex-wrap gap-3">
         <div>
-          <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100">Financial Reports</h1>
-          <p className="text-sm text-slate-500">Revenue tracking by day, week, and month</p>
+          <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100">{t('Financial Reports')}</h1>
+          <p className="text-sm text-slate-500">{t('Revenue tracking by day, week, and month')}</p>
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
@@ -66,7 +72,7 @@ export default function DoctorReports() {
                   period === p ? 'bg-white dark:bg-slate-900 text-primary-600 shadow-sm' : 'text-slate-500'
                 }`}
               >
-                {p}
+                {t(p)}
               </button>
             ))}
           </div>
@@ -80,19 +86,19 @@ export default function DoctorReports() {
 
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <StatCard
-          title="Gross Revenue"
+          title={t('Gross Revenue')}
           value={formatCurrency(currentSummary?.gross_income || 0)}
           icon={<DollarSign size={18} />}
         />
         <StatCard
-          title="Refunds"
+          title={t('Refunds')}
           value={formatCurrency(currentSummary?.total_refunds || 0)}
           icon={<Activity size={18} />}
           iconBg="bg-red-50 dark:bg-red-900/20"
           iconColor="text-red-500"
         />
         <StatCard
-          title="Net Revenue"
+          title={t('Net Revenue')}
           value={formatCurrency(currentSummary?.net_income || 0)}
           icon={<TrendingUp size={18} />}
           iconBg="bg-green-50 dark:bg-green-900/20"
@@ -103,10 +109,10 @@ export default function DoctorReports() {
       <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700 p-5">
         <h2 className="font-semibold text-slate-900 dark:text-slate-100 mb-4 flex items-center gap-2">
           <Calendar size={16} className="text-primary-600" />
-          Revenue Breakdown ({period})
+          {t('Revenue Breakdown')} ({t(period)})
         </h2>
         {chartData.length === 0 ? (
-          <div className="h-64 flex items-center justify-center text-sm text-slate-400">No financial records for this period.</div>
+          <div className="h-64 flex items-center justify-center text-sm text-slate-400">{t('No financial records for this period.')}</div>
         ) : (
           <div className="h-72">
             <ResponsiveContainer width="100%" height="100%">
@@ -115,7 +121,7 @@ export default function DoctorReports() {
                 <XAxis dataKey="name" tick={{ fontSize: 12 }} />
                 <YAxis tick={{ fontSize: 12 }} />
                 <Tooltip formatter={(val) => formatCurrency(val)} />
-                <Bar dataKey="revenue" fill="#0d9488" radius={[6, 6, 0, 0]} name="Revenue" />
+                <Bar dataKey="revenue" fill="#0d9488" radius={[6, 6, 0, 0]} name={t('Revenue')} />
               </BarChart>
             </ResponsiveContainer>
           </div>

@@ -14,20 +14,22 @@ const {
   authenticateToken,
   requireRole,
   requireTenant,
+  requireClinicFeature,
   requireActiveSubscription,
   checkPlanLimit,
   auditLog,
 } = require('../middleware/auth');
 const { createValidationError, createNotFoundError } = require('../middleware/errorHandler');
+const { clinicDate } = require('../utils/clinicTime');
 
 const router = express.Router();
 
-router.use(authenticateToken, requireTenant);
+router.use(authenticateToken, requireTenant, requireClinicFeature('patients'));
 
 /**
  * Validates and sanitizes patient input fields.
  */
-function validatePatientInput(body, isUpdate = false) {
+function validatePatientInput(body, isUpdate = false, todayDate = new Date().toISOString().slice(0, 10)) {
   const errors = [];
   const data = {};
 
@@ -58,8 +60,10 @@ function validatePatientInput(body, isUpdate = false) {
     data.blood_type = null;
   }
 
-  if (body.age !== undefined && body.age !== null && body.age !== '' && !Number.isNaN(Number(body.age))) {
-    data.age = parseInt(body.age, 10);
+  if (body.age !== undefined && body.age !== null && body.age !== '') {
+    const age = Number(body.age);
+    if (!Number.isInteger(age) || age < 0 || age > 120) errors.push('Age must be a whole number from 0 to 120.');
+    else data.age = age;
   } else if (body.age === '' || body.age === null) {
     data.age = null;
   }
@@ -74,13 +78,26 @@ function validatePatientInput(body, isUpdate = false) {
     }
   }
 
+  if (body.date_of_birth !== undefined && body.date_of_birth !== null && body.date_of_birth !== '') {
+    const value = body.date_of_birth;
+    const parsed = typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) ? new Date(`${value}T00:00:00Z`) : null;
+    if (!parsed || !Number.isFinite(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== value || value > todayDate) {
+      errors.push('Date of birth must be a valid date that is not in the future.');
+    } else {
+      const today = new Date(`${todayDate}T00:00:00Z`);
+      let age = today.getUTCFullYear() - parsed.getUTCFullYear();
+      if (today.getUTCMonth() < parsed.getUTCMonth() || (today.getUTCMonth() === parsed.getUTCMonth() && today.getUTCDate() < parsed.getUTCDate())) age -= 1;
+      data.age = age;
+    }
+  }
+
   return { valid: errors.length === 0, errors, data };
 }
 
 // ---------------------------------------------------------------------------
 // GET /api/v1/patients
 // ---------------------------------------------------------------------------
-router.get('/', (req, res, next) => {
+router.get('/', requireRole('receptionist', 'assistant_doctor', 'main_doctor'), (req, res, next) => {
   try {
     const db = getDb();
     const search = req.query.search ? `%${req.query.search.trim()}%` : null;
@@ -99,8 +116,7 @@ router.get('/', (req, res, next) => {
     const totalRow = db.prepare(`SELECT COUNT(*) as total FROM patients ${whereClause}`).get(...params);
 
     const patients = db.prepare(`
-      SELECT id, patient_code, full_name, date_of_birth, age, phone, secondary_phone,
-             address, national_id, emergency_contact_name, emergency_contact_phone,
+       SELECT id, patient_code, full_name, date_of_birth, age, phone, secondary_phone,
              blood_type, created_at, updated_at
       FROM patients ${whereClause}
       ORDER BY created_at DESC
@@ -127,20 +143,28 @@ router.get('/', (req, res, next) => {
 // ---------------------------------------------------------------------------
 // GET /api/v1/patients/:id
 // ---------------------------------------------------------------------------
-router.get('/:id', (req, res, next) => {
+router.get('/:id', requireRole('receptionist', 'assistant_doctor', 'main_doctor'), (req, res, next) => {
   try {
     const db = getDb();
-    const patient = db.prepare(
+    const patientRow = db.prepare(
       `SELECT * FROM patients WHERE id = ? AND clinic_id = ?`
     ).get(req.params.id, req.clinicId);
 
-    if (!patient) return next(createNotFoundError(`Patient #${req.params.id} not found.`));
+    if (!patientRow) return next(createNotFoundError(`Patient #${req.params.id} not found.`));
+
+    const patient = { ...patientRow };
+    if (req.user.role !== 'main_doctor') delete patient.national_id;
+    if (req.user.role === 'assistant_doctor') {
+      delete patient.emergency_contact_name;
+      delete patient.emergency_contact_phone;
+      delete patient.secondary_phone;
+    }
 
     const recentAppointments = db.prepare(`
       SELECT id, visit_type, appointment_date, appointment_time, status
       FROM appointments WHERE patient_id = ? AND clinic_id = ?
       ORDER BY appointment_date DESC, appointment_time DESC LIMIT 5
-    `).all(patient.id, req.clinicId);
+    `).all(patientRow.id, req.clinicId);
 
     return res.status(200).json({
       status: 'success',
@@ -154,9 +178,9 @@ router.get('/:id', (req, res, next) => {
 // ---------------------------------------------------------------------------
 // POST /api/v1/patients
 // ---------------------------------------------------------------------------
-router.post('/', requireActiveSubscription, checkPlanLimit('patients'), (req, res, next) => {
+router.post('/', requireRole('receptionist', 'main_doctor'), requireActiveSubscription, checkPlanLimit('patients'), (req, res, next) => {
   try {
-    const { valid, errors, data } = validatePatientInput(req.body, false);
+    const { valid, errors, data } = validatePatientInput(req.body, false, clinicDate(getDb(), req.clinicId));
     if (!valid) return next(createValidationError(errors.join(' | ')));
 
     const db = getDb();
@@ -207,13 +231,13 @@ router.post('/', requireActiveSubscription, checkPlanLimit('patients'), (req, re
 // ---------------------------------------------------------------------------
 // PUT /api/v1/patients/:id
 // ---------------------------------------------------------------------------
-router.put('/:id', requireActiveSubscription, (req, res, next) => {
+router.put('/:id', requireRole('receptionist', 'assistant_doctor', 'main_doctor'), requireActiveSubscription, (req, res, next) => {
   try {
     const db = getDb();
     const patient = db.prepare(`SELECT id FROM patients WHERE id = ? AND clinic_id = ?`).get(req.params.id, req.clinicId);
     if (!patient) return next(createNotFoundError(`Patient #${req.params.id} not found.`));
 
-    const { valid, errors, data } = validatePatientInput(req.body, true);
+    const { valid, errors, data } = validatePatientInput(req.body, true, clinicDate(db, req.clinicId));
     if (!valid) return next(createValidationError(errors.join(' | ')));
 
     if (Object.keys(data).length === 0) {
@@ -252,7 +276,7 @@ router.get(
     try {
       const db = getDb();
       const patient = db.prepare(
-        `SELECT id, patient_code, full_name, age, blood_type, phone FROM patients WHERE id = ? AND clinic_id = ?`
+        `SELECT id, patient_code, full_name, age, blood_type, phone, address, date_of_birth FROM patients WHERE id = ? AND clinic_id = ?`
       ).get(req.params.id, req.clinicId);
       if (!patient) return next(createNotFoundError(`Patient #${req.params.id} not found.`));
 
@@ -261,8 +285,8 @@ router.get(
                a.visit_type,
                u.full_name AS triage_by_name
         FROM visits v
-        LEFT JOIN appointments a ON v.appointment_id = a.id
-        LEFT JOIN users u ON v.triage_by = u.id
+        LEFT JOIN appointments a ON v.appointment_id = a.id AND a.clinic_id = v.clinic_id
+        LEFT JOIN users u ON v.triage_by = u.id AND u.clinic_id = v.clinic_id
         WHERE v.patient_id = ? AND v.clinic_id = ?
         ORDER BY v.visit_date DESC, v.id DESC
       `).all(patient.id, req.clinicId);
@@ -277,7 +301,7 @@ router.get(
         consultations = db.prepare(`
           SELECT c.*, u.full_name AS doctor_name
           FROM consultations c
-          LEFT JOIN users u ON c.doctor_id = u.id
+          LEFT JOIN users u ON c.doctor_id = u.id AND u.clinic_id = c.clinic_id
           WHERE c.visit_id IN (${placeholders}) AND c.clinic_id = ?
         `).all(...visitIds, req.clinicId);
 
@@ -320,11 +344,22 @@ router.get(
       }
 
       const emr = visits.map(v => {
-        const vConsults = consultByVisit[v.id] || [];
+        const vConsults = (consultByVisit[v.id] || []).map((consultation) => {
+          let obgyn_data = null;
+          try { obgyn_data = consultation.obgyn_data_json ? JSON.parse(consultation.obgyn_data_json) : null; } catch { /* Preserve malformed legacy JSON as unavailable. */ }
+          return { ...consultation, obgyn_data };
+        });
         const primaryConsult = vConsults[0] || null;
         const vRx = vConsults.flatMap(c => rxByConsult[c.id] || []);
+        let requested_labs = [];
+        try { requested_labs = v.requested_labs_json ? JSON.parse(v.requested_labs_json) : []; } catch { requested_labs = []; }
+        let lab_results = {};
+        try { lab_results = v.lab_results_json ? JSON.parse(v.lab_results_json) : {}; } catch { lab_results = {}; }
         return {
           ...v,
+          requested_labs: Array.isArray(requested_labs) ? requested_labs : [],
+          lab_results: lab_results && typeof lab_results === 'object' && !Array.isArray(lab_results) ? lab_results : {},
+          other_lab_results: v.other_lab_results || '',
           diagnosis: primaryConsult?.diagnosis || null,
           clinical_notes: primaryConsult?.clinical_notes || null,
           ultrasound_report: primaryConsult?.ultrasound_report || null,

@@ -52,7 +52,7 @@ export function Button({
       disabled={disabled || loading}
       className={cn(
         'inline-flex items-center justify-center font-medium rounded-lg',
-        'transition-colors duration-150 ease-in-out',
+        'transition-[transform,box-shadow,background-color,color,border-color] duration-200 ease-out hover:-translate-y-px active:translate-y-0 active:scale-[.98]',
         'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2',
         'disabled:opacity-60 disabled:cursor-not-allowed',
         variants[variant],

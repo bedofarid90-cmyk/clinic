@@ -16,6 +16,7 @@ import { Input } from '../../components/ui/Input';
 import { Select } from '../../components/ui/Select';
 import { Modal } from '../../components/ui/Modal';
 import { formatDate } from '../../utils/formatters';
+import { useLanguage } from '../../utils/LanguageContext';
 
 const BLOOD_TYPES = [
   { value: '', label: 'Unknown' },
@@ -24,6 +25,7 @@ const BLOOD_TYPES = [
 
 export default function ReceptionPatients() {
   const qc = useQueryClient();
+  const { t } = useLanguage();
   const location = useLocation();
   const navigate = useNavigate();
 
@@ -59,21 +61,21 @@ export default function ReceptionPatients() {
     mutationFn: api.patients.create,
     onSuccess: (res) => {
       const code = res?.data?.patient?.patient_code || '';
-      toast.success(`Patient registered: ${code}`);
+      toast.success(`${t('Patient registered')}: ${code}`);
       qc.invalidateQueries({ queryKey: ['patients'] });
       closeModal();
     },
-    onError: (err) => toast.error(err?.response?.data?.message || err.message || 'Registration failed'),
+    onError: (err) => toast.error(err?.response?.data?.message || err.message || t('Registration failed')),
   });
 
   const updatePatient = useMutation({
     mutationFn: ({ id, payload }) => api.patients.update(id, payload),
     onSuccess: () => {
-      toast.success('Patient updated');
+      toast.success(t('Patient updated'));
       qc.invalidateQueries({ queryKey: ['patients'] });
       closeModal();
     },
-    onError: (err) => toast.error(err?.response?.data?.message || err.message || 'Update failed'),
+    onError: (err) => toast.error(err?.response?.data?.message || err.message || t('Update failed')),
   });
 
   const openEdit = (p) => {
@@ -109,15 +111,15 @@ export default function ReceptionPatients() {
     <div className="space-y-5 animate-fade-in">
       {/* Header */}
       <div className="flex items-center justify-between flex-wrap gap-3">
-        <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100">Patients</h1>
+        <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100">{t('Patients')}</h1>
         <Button size="sm" leftIcon={<Plus size={14} />} onClick={() => { setEditingPatient(null); reset({}); setShowNew(true); }}>
-          Register New Patient
+          {t('Register New Patient')}
         </Button>
       </div>
 
       {/* Search */}
       <Input
-        placeholder="Search by name, phone, or patient code..."
+        placeholder={t('Search by name, phone, or patient code...')}
         leftAddon={<Search size={14} />}
         value={search}
         onChange={e => { setSearch(e.target.value); setPage(1); }}
@@ -126,11 +128,11 @@ export default function ReceptionPatients() {
       {/* Table */}
       <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700 overflow-x-auto">
         {isLoading ? (
-          <div className="text-center py-12 text-sm text-slate-400">Searching...</div>
+          <div className="text-center py-12 text-sm text-slate-400">{t('Searching...')}</div>
         ) : patients.length === 0 ? (
           <div className="flex flex-col items-center py-12 text-slate-400">
             <User size={36} className="mb-2 opacity-30" />
-            <p className="text-sm">{search ? `No patients matching "${search}"` : 'No patients registered yet'}</p>
+            <p className="text-sm">{search ? `${t('No patients matching')} "${search}"` : t('No patients registered yet')}</p>
           </div>
         ) : (
           <>
@@ -138,7 +140,7 @@ export default function ReceptionPatients() {
               <thead className="bg-slate-50 dark:bg-slate-800 text-xs font-semibold text-slate-600 dark:text-slate-400 uppercase tracking-wide">
                 <tr>
                   {['Code', 'Name', 'Age', 'Phone', 'Blood', 'Registered', 'Actions'].map(h => (
-                    <th key={h} className="px-4 py-3 text-left">{h}</th>
+                    <th key={h} className="px-4 py-3 text-left">{t(h)}</th>
                   ))}
                 </tr>
               </thead>
@@ -161,7 +163,7 @@ export default function ReceptionPatients() {
                       <button
                         onClick={() => openEdit(p)}
                         className="text-slate-400 hover:text-primary-600 p-1 rounded"
-                        title="Edit Patient"
+                        title={t('Edit Patient')}
                       >
                         <Edit2 size={14} />
                       </button>
@@ -173,11 +175,11 @@ export default function ReceptionPatients() {
 
             {totalPages > 1 && (
               <div className="px-4 py-3 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs text-slate-500">
-                <span>{pagination.total} patients total</span>
+                <span>{pagination.total} {t('patients total')}</span>
                 <div className="flex gap-2">
-                  <Button size="xs" variant="outline" disabled={page === 1} onClick={() => setPage(p => p - 1)}>← Prev</Button>
-                  <span className="px-2 py-1">Page {page} of {totalPages}</span>
-                  <Button size="xs" variant="outline" disabled={page >= totalPages} onClick={() => setPage(p => p + 1)}>Next →</Button>
+                  <Button size="xs" variant="outline" disabled={page === 1} onClick={() => setPage(p => p - 1)}>← {t('Prev')}</Button>
+                  <span className="px-2 py-1">{t('Page')} {page} {t('of')} {totalPages}</span>
+                  <Button size="xs" variant="outline" disabled={page >= totalPages} onClick={() => setPage(p => p + 1)}>{t('Next')} →</Button>
                 </div>
               </div>
             )}
@@ -186,32 +188,32 @@ export default function ReceptionPatients() {
       </div>
 
       {/* Register / Edit Patient Modal */}
-      <Modal isOpen={showNew} onClose={closeModal} title={editingPatient ? 'Edit Patient' : 'Register New Patient'} size="lg">
+      <Modal isOpen={showNew} onClose={closeModal} title={editingPatient ? t('Edit Patient') : t('Register New Patient')} size="lg">
         <form onSubmit={handleSubmit(onSubmit)} className="space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div className="sm:col-span-2">
-              <Input label="Full Name" required placeholder="Patient full name"
+              <Input label={t('Full Name')} required placeholder={t('Patient full name')}
                 error={errors.full_name?.message}
-                {...register('full_name', { required: 'Name is required' })} />
+                {...register('full_name', { required: t('Name is required') })} />
             </div>
-            <Input label="Phone" required placeholder="01xxxxxxxxx"
+            <Input label={t('Phone')} required placeholder="01xxxxxxxxx"
               error={errors.phone?.message}
-              {...register('phone', { required: 'Phone is required' })} />
-            <Input label="Secondary Phone" placeholder="01xxxxxxxxx" {...register('secondary_phone')} />
-            <Input label="Date of Birth" type="date" {...register('date_of_birth')} />
-            <Input label="Age (if DOB unknown)" type="number" min="0" max="120" {...register('age')} />
-            <Select label="Blood Type" options={BLOOD_TYPES} {...register('blood_type')} />
-            <Input label="National ID" placeholder="14-digit ID" {...register('national_id')} />
+              {...register('phone', { required: t('Phone is required') })} />
+            <Input label={t('Secondary Phone')} placeholder="01xxxxxxxxx" {...register('secondary_phone')} />
+            <Input label={t('Date of Birth')} type="date" {...register('date_of_birth')} />
+            <Input label={t('Age (if DOB unknown)')} type="number" min="0" max="120" {...register('age')} />
+            <Select label={t('Blood Type')} options={BLOOD_TYPES.map(o => ({ ...o, label: t(o.label) }))} {...register('blood_type')} />
+            <Input label={t('National ID')} placeholder={t('14-digit ID')} {...register('national_id')} />
             <div className="sm:col-span-2">
-              <Input label="Address" placeholder="Street, City" {...register('address')} />
+              <Input label={t('Address')} placeholder={t('Street, City')} {...register('address')} />
             </div>
-            <Input label="Emergency Contact Name" {...register('emergency_contact_name')} />
-            <Input label="Emergency Contact Phone" {...register('emergency_contact_phone')} />
+            <Input label={t('Emergency Contact Name')} {...register('emergency_contact_name')} />
+            <Input label={t('Emergency Contact Phone')} {...register('emergency_contact_phone')} />
           </div>
           <div className="flex justify-end gap-3 pt-2 border-t border-slate-200 dark:border-slate-700">
-            <Button type="button" variant="secondary" onClick={closeModal}>Cancel</Button>
+            <Button type="button" variant="secondary" onClick={closeModal}>{t('Cancel')}</Button>
             <Button type="submit" loading={createPatient.isPending || updatePatient.isPending} leftIcon={<Plus size={14} />}>
-              {editingPatient ? 'Save Changes' : 'Register Patient'}
+              {editingPatient ? t('Save Changes') : t('Register Patient')}
             </Button>
           </div>
         </form>

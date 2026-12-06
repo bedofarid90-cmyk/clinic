@@ -3,7 +3,7 @@
  * Every endpoint and HTTP method matches the backend Express routes exactly.
  */
 
-import client, { API_BASE } from './client';
+import client from './client';
 
 export const auth = {
   login: (credentials) =>
@@ -26,6 +26,16 @@ export const clinic = {
     client.get('/clinic/profile').then((r) => r.data),
   updateProfile: (payload) =>
     client.put('/clinic/profile', payload).then((r) => r.data),
+  updateAssistantLabs: (tests) =>
+    client.put('/clinic/assistant-labs', { tests }).then((r) => r.data),
+  getPrintTemplate: (kind) =>
+    client.get(`/clinic/templates/${kind}`, { responseType: 'blob' }).then((r) => r.data),
+  uploadPrintTemplate: (kind, formData) =>
+    client.put(`/clinic/templates/${kind}`, formData, { headers: { 'Content-Type': undefined } }).then((r) => r.data),
+  savePrintTemplateLayout: (kind, layout) =>
+    client.put(`/clinic/templates/${kind}/layout`, { layout }).then((r) => r.data),
+  deletePrintTemplate: (kind) =>
+    client.delete(`/clinic/templates/${kind}`).then((r) => r.data),
   getUsage: () =>
     client.get('/clinic/usage').then((r) => r.data),
   upgradeSubscription: (planId) =>
@@ -36,6 +46,8 @@ export const clinic = {
     client.post('/clinic/staff', payload).then((r) => r.data),
   updateStaff: (id, payload) =>
     client.put(`/clinic/staff/${id}`, payload).then((r) => r.data),
+  removeStaff: (id) =>
+    client.delete(`/clinic/staff/${id}`).then((r) => r.data),
 };
 
 export const superAdmin = {
@@ -45,6 +57,12 @@ export const superAdmin = {
     client.get('/super-admin/clinics').then((r) => r.data),
   updateClinic: (id, payload) =>
     client.patch(`/super-admin/clinics/${id}`, payload).then((r) => r.data),
+  getUpdates: () => client.get('/super-admin/updates').then((r) => r.data),
+  publishUpdate: (payload) => client.post('/super-admin/updates', payload).then((r) => r.data),
+};
+
+export const platformUpdates = {
+  getLatest: () => client.get('/platform-updates/latest').then((r) => r.data),
 };
 
 export const patients = {
@@ -84,6 +102,8 @@ export const visits = {
     client.get('/visits/queue/triage').then((r) => r.data),
   getDoctorQueue: () =>
     client.get('/visits/queue/doctor').then((r) => r.data),
+  getTodayQueue: () =>
+    client.get('/visits/queue/today').then((r) => r.data),
 };
 
 export const consultations = {
@@ -123,11 +143,15 @@ export const drugs = {
     client.put(`/drugs/${drugId}/favorite`).then((r) => r.data),
   create: (payload) =>
     client.post('/drugs', payload).then((r) => r.data),
+  update: (drugId, payload) =>
+    client.put(`/drugs/${drugId}`, payload).then((r) => r.data),
 };
 
 export const financial = {
   record: (payload) =>
     client.post('/financial/record', payload).then((r) => r.data),
+  getRefundablePayments: (patientId) =>
+    client.get(`/financial/refundable/${patientId}`).then((r) => r.data),
   getDailyReport: (date) =>
     client.get('/financial/report/daily', { params: date ? { date } : {} }).then((r) => r.data),
   getWeeklyReport: (week) =>
@@ -153,19 +177,10 @@ export const uploads = {
   uploadUltrasound: (formData) =>
     client
       .post('/uploads/ultrasound', formData, {
-        headers: { 'Content-Type': 'multipart/form-data' },
+        headers: { 'Content-Type': undefined },
       })
       .then((r) => r.data),
-  getFileUrl: (id) => {
-    try {
-      const token = JSON.parse(localStorage.getItem('clinic_token') ?? 'null');
-      return token
-        ? `${API_BASE}/uploads/${id}?token=${encodeURIComponent(token)}`
-        : `${API_BASE}/uploads/${id}`;
-    } catch {
-      return `${API_BASE}/uploads/${id}`;
-    }
-  },
+  getFile: (id) => client.get(`/uploads/${id}`, { responseType: 'blob' }).then((r) => r.data),
   delete: (id) =>
     client.delete(`/uploads/${id}`).then((r) => r.data),
 };
@@ -175,6 +190,7 @@ const api = {
   saas,
   clinic,
   superAdmin,
+  platformUpdates,
   patients,
   appointments,
   visits,

@@ -33,7 +33,9 @@ The system has been upgraded from a single-clinic LAN application to a **Multi-T
 
 ---
 
-## 3. Default Demo Accounts
+## 3. Development-only Demo Accounts
+
+Demo accounts are not created by default. Set `SEED_DEMO_ACCOUNTS=true` only for a disposable development database. A local platform administrator can be bootstrapped with `SUPER_ADMIN_USERNAME`, `SUPER_ADMIN_EMAIL`, and a 16+ character `SUPER_ADMIN_PASSWORD`; remove the password after startup. Production also requires this explicit bootstrap. Public clinic self-registration is disabled, and only a platform administrator can create clinic workspaces.
 
 | Role | Username | Password | Scope |
 |---|---|---|---|
@@ -46,7 +48,7 @@ The system has been upgraded from a single-clinic LAN application to a **Multi-T
 
 ## 4. Production SaaS Deployment Checklist
 
-1. Set `NODE_ENV=production`, a strong `JWT_SECRET`, and `CORS_ORIGINS=https://your-domain.com` in `server/.env`.
-2. Set `VITE_API_URL=https://api.your-domain.com` in `client/.env` before running `npm run build`.
-3. Persist `server/data/`, `uploads/`, and `backups/` on durable block storage.
-4. Change all default demo account passwords immediately in production.
+1. Set `NODE_ENV=production`, a unique random `JWT_SECRET` of at least 32 characters, and `CORS_ORIGINS=https://your-domain.com` in `server/.env`.
+2. On first production startup, set `SUPER_ADMIN_USERNAME`, `SUPER_ADMIN_EMAIL`, and a unique `SUPER_ADMIN_PASSWORD` of at least 16 characters. Remove `SUPER_ADMIN_PASSWORD` after startup. Unchanged demo passwords are disabled automatically.
+3. Set `VITE_API_URL=https://api.your-domain.com` in `client/.env` before running `npm run build`.
+4. Persist `server/data/`, `uploads/`, and `backups/` on durable block storage.

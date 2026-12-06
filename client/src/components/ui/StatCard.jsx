@@ -20,7 +20,7 @@ import { TrendingUp, TrendingDown, Minus } from 'lucide-react';
  */
 export function StatCard({ title, value, icon, iconBg, iconColor, subtitle, trend, trendValue, className }) {
   return (
-    <div className={cn('bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700 p-5', className)}>
+    <div className={cn('surface-card-hover group relative overflow-hidden bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700 p-5', className)}>
       <div className="flex items-start justify-between gap-4">
         <div className="flex-1 min-w-0">
           <p className="text-sm font-medium text-slate-500 dark:text-slate-400 truncate">{title}</p>
@@ -38,8 +38,8 @@ export function StatCard({ title, value, icon, iconBg, iconColor, subtitle, tren
           )}
         </div>
         {icon && (
-          <div className={cn('p-2.5 rounded-xl shrink-0', iconBg || 'bg-primary-50 dark:bg-primary-900/30')}>
-            <span className={cn('block', iconColor || 'text-primary-600 dark:text-primary-400')}>
+          <div className={cn('p-2.5 rounded-xl shrink-0 transition-transform duration-300 group-hover:scale-110', iconBg || 'bg-primary-50 dark:bg-primary-900/30')}>
+            <span className={cn('block transition-transform duration-300 group-hover:rotate-[-4deg]', iconColor || 'text-primary-600 dark:text-primary-400')}>
               {icon}
             </span>
           </div>

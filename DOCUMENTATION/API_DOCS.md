@@ -1,9 +1,11 @@
 # Ob/Gyn Clinic Management System — API Documentation
 
 **Version:** 1.0.0  
-**Base URL:** `http://192.168.1.10:3001/api`  
-**Protocol:** HTTP/REST (LAN only — no HTTPS required within private network)  
+**Current API base URL:** `http://<server>:3001/api/v1`
+**Health endpoint:** `http://<server>:3001/health`
 **Content-Type:** `application/json`  
+
+> **Current implementation note:** This document contains legacy examples below. The server source is authoritative where they differ: role values are `main_doctor`, `assistant_doctor`, `receptionist`, and `super_admin`; appointment and visit states use lower-case values (`booked`, `checked_in`, `in_triage`, `ready_for_doctor`, `in_consultation`, `completed`, `cancelled`). Financial writes use `service_type`, `payment_method`, `patient_id`, and `amount`. Refunds require `is_refund: true`, `refund_of_id`, and a positive `refund_amount`; `GET /financial/refundable/:patientId` lists balances. All clinic dates and financial reporting dates use the clinic timezone. Uploads are limited to 20 MB and accepted content is verified from its file signature.
 
 ---
 
@@ -1582,7 +1584,7 @@ curl -X POST http://192.168.1.10:3001/api/uploads/ultrasound \
 
 | Status | Code | Trigger |
 |--------|------|---------|
-| `413` | `FILE_TOO_LARGE` | File exceeds MAX_UPLOAD_MB |
+| `413` | `FILE_TOO_LARGE` | File exceeds the 20 MB upload limit |
 | `415` | `UNSUPPORTED_MEDIA_TYPE` | File is not JPEG or PNG |
 | `404` | `NOT_FOUND` | Consultation ID does not exist |
 

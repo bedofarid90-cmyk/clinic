@@ -14,6 +14,7 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import toast from 'react-hot-toast';
 import { visits, appointments } from '@/api/index';
+import { translateUiText } from '../utils/LanguageContext';
 
 /** React Query cache key for the queue */
 export const QUEUE_QUERY_KEY = ['queue'];
@@ -68,11 +69,11 @@ export function useQueue() {
   const checkInMutation = useMutation({
     mutationFn: (appointmentId) => appointments.updateStatus(appointmentId, 'checked_in'),
     onSuccess: () => {
-      toast.success('تم تسجيل وصول المريض');
+      toast.success(translateUiText('Patient checked in!'));
       queryClient.invalidateQueries({ queryKey: QUEUE_QUERY_KEY });
     },
     onError: (err) => {
-      toast.error(err?.response?.data?.message ?? 'فشل تسجيل الوصول');
+      toast.error(translateUiText(err?.response?.data?.message ?? 'Check-in failed'));
     },
   });
 
@@ -97,7 +98,7 @@ export function useQueue() {
       if (context?.previous) {
         queryClient.setQueryData(QUEUE_QUERY_KEY, context.previous);
       }
-      toast.error(err?.response?.data?.message ?? 'فشل تحديث الحالة');
+      toast.error(translateUiText(err?.response?.data?.message ?? 'Failed to update status.'));
     },
     onSettled: () => {
       queryClient.invalidateQueries({ queryKey: QUEUE_QUERY_KEY });

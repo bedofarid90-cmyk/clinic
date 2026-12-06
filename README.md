@@ -40,7 +40,7 @@ start-client.bat
 
 ---
 
-## Default Login Credentials
+## Development Demo Login Credentials
 
 | Role | Username | Password |
 |------|----------|----------|
@@ -48,7 +48,11 @@ start-client.bat
 | Assistant Doctor | `assistant` | `assistant123` |
 | Receptionist | `reception` | `reception123` |
 
-> ⚠️ **Change all passwords immediately after first login!**
+> Demo accounts are **not** created by default. To enable them for a disposable development database only, set `SEED_DEMO_ACCOUNTS=true`. Production always ignores this option, disables unchanged demo passwords, and requires a one-time super-admin bootstrap password from environment variables. Remove that bootstrap password after the first startup.
+
+### Platform administrator access
+
+Open `http://localhost:5173/admin` after signing in with the platform administrator account. On a new local database, set `SUPER_ADMIN_USERNAME`, `SUPER_ADMIN_EMAIL`, and a unique `SUPER_ADMIN_PASSWORD` (16+ characters) in `server/.env`, start the API once, then remove the password from the environment file. Clinic creation is limited to this administrator; public sign-up is disabled.
 
 ---
 
@@ -64,7 +68,7 @@ start-client.bat
 - **Backend**: Node.js + Express.js (port 3001)
 - **Frontend**: React + Vite + Tailwind CSS (port 3000)
 - **Database**: SQLite (better-sqlite3) — single file, zero configuration
-- **Backups**: Automatic daily ZIP backups, 30-day retention
+- **Backups**: Daily ZIP archives with a consistent SQLite snapshot; the 30 newest archives are retained
 
 ---
 
@@ -109,4 +113,4 @@ manual-backup.bat
 ```
 
 Backups are stored in `backups/` as timestamped ZIP files.
-Automatic backup runs daily at midnight.
+Automatic backup runs daily at midnight in `CLINIC_TIMEZONE` (defaults to `Africa/Cairo`). It retains the 30 newest backup archives.

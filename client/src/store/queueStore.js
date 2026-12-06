@@ -6,7 +6,8 @@
 import { create } from 'zustand';
 import { subscribeWithSelector } from 'zustand/middleware';
 import toast from 'react-hot-toast';
-import { API_BASE } from '../api/client';
+import { API_BASE, getStoredAuthToken } from '../api/client';
+import { translateUiText } from '../utils/LanguageContext';
 
 const POLL_INTERVAL_MS = 30_000;
 
@@ -24,7 +25,7 @@ export const useQueueStore = create(
       set({ loading: true, error: null });
 
       try {
-        const token = JSON.parse(localStorage.getItem('clinic_token') ?? 'null');
+        const token = getStoredAuthToken();
         if (!token) {
           set({ loading: false });
           return;
@@ -55,7 +56,7 @@ export const useQueueStore = create(
       }));
 
       try {
-        const token = JSON.parse(localStorage.getItem('clinic_token') ?? 'null');
+        const token = getStoredAuthToken();
         const res = await fetch(`${API_BASE}/appointments/${appointmentId}/status`, {
           method: 'PUT',
           headers: {
@@ -68,14 +69,14 @@ export const useQueueStore = create(
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         get().fetchQueue();
       } catch {
-        toast.error('Failed to update status.');
+        toast.error(translateUiText('Failed to update status.'));
         get().fetchQueue();
       }
     },
 
     checkInPatient: async (appointmentId) => {
       try {
-        const token = JSON.parse(localStorage.getItem('clinic_token') ?? 'null');
+        const token = getStoredAuthToken();
         const res = await fetch(`${API_BASE}/appointments/${appointmentId}/status`, {
           method: 'PUT',
           headers: {
@@ -87,16 +88,16 @@ export const useQueueStore = create(
 
         if (!res.ok) {
           const err = await res.json();
-          toast.error(err?.message ?? 'Check-in failed');
+          toast.error(translateUiText(err?.message ?? 'Check-in failed'));
           return { success: false };
         }
 
         const data = await res.json();
-        toast.success('Patient checked in!');
+        toast.success(translateUiText('Patient checked in!'));
         get().fetchQueue();
         return { success: true, appointment: data.data };
       } catch {
-        toast.error('Unable to reach server');
+        toast.error(translateUiText('Unable to reach server'));
         return { success: false };
       }
     },

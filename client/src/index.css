@@ -1,9 +1,9 @@
 /**
  * @file src/index.css
- * @description Global styles — Tailwind directives + Inter font + custom scrollbar + print media.
+ * @description Global styles — bilingual typography, subtle motion, custom scrollbar, and print media.
  */
 
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&family=Inter:wght@400;500;600;700;800&display=swap');
 
 @tailwind base;
 @tailwind components;
@@ -12,14 +12,31 @@
 /* ── Base ─────────────────────────────────────────────────── */
 @layer base {
   html {
-    font-family: 'Inter', system-ui, sans-serif;
+    --font-sans: 'Inter';
+    font-family: var(--font-sans), system-ui, sans-serif;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+    scroll-behavior: smooth;
+  }
+
+  html[dir='rtl'] body { direction: rtl; }
+  html[dir='rtl'] .text-left { text-align: right; }
+  html[dir='rtl'] .text-right { text-align: left; }
+  html[lang='ar'] {
+    --font-sans: 'IBM Plex Sans Arabic';
+    font-family: var(--font-sans), 'Inter', sans-serif;
   }
 
   body {
     @apply bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100;
+    font-family: var(--font-sans), system-ui, sans-serif;
   }
+
+  button, input, select, textarea { font: inherit; }
+  button:not(:disabled) { transition: transform 180ms ease, box-shadow 180ms ease, color 180ms ease, background-color 180ms ease, border-color 180ms ease; }
+  button:not(:disabled):active { transform: scale(.985); }
+  ::selection { background: rgb(20 184 166 / 22%); }
 
   /* Remove default number input arrows */
   input[type='number']::-webkit-outer-spin-button,
@@ -49,6 +66,32 @@
     -webkit-line-clamp: 3;
     -webkit-box-orient: vertical;
     overflow: hidden;
+  }
+
+  .surface-card-hover {
+    transition: transform 240ms cubic-bezier(.2,.75,.25,1), box-shadow 240ms ease, border-color 240ms ease;
+  }
+  .surface-card-hover:hover {
+    transform: translateY(-3px);
+    border-color: rgb(153 246 228 / 80%);
+    box-shadow: 0 14px 32px -18px rgb(13 148 136 / 38%);
+  }
+  .dark .surface-card-hover:hover {
+    border-color: rgb(15 118 110 / 80%);
+    box-shadow: 0 14px 32px -18px rgb(20 184 166 / 20%);
+  }
+  .nav-item { transition: color 180ms ease, background-color 180ms ease, transform 180ms ease; }
+  .nav-item:hover { transform: translateX(2px); }
+  [dir='rtl'] .nav-item:hover { transform: translateX(-2px); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  *, *::before, *::after {
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+    transition-duration: .01ms !important;
   }
 }
 

@@ -3,13 +3,12 @@
  */
 
 import React, { useEffect } from 'react';
-import { Routes, Route, Navigate, useNavigate } from 'react-router-dom';
+import { Routes, Route, Navigate, useNavigate, useLocation } from 'react-router-dom';
 import { useAuthStore } from '@/store/authStore';
 
 /* ── Public Pages ──────────────────────────────────────────────────────────── */
 import LandingPage from '@/pages/LandingPage';
 import LoginPage   from '@/pages/LoginPage';
-import SignupPage  from '@/pages/SignupPage';
 
 /* ── Layouts ───────────────────────────────────────────────────────────────── */
 import ReceptionLayout from '@/components/layout/ReceptionLayout';
@@ -64,15 +63,44 @@ function PageSpinner() {
 }
 
 function ProtectedRoute({ allowedRole, children }) {
-  const { isAuthenticated, user } = useAuthStore();
+  const { isAuthenticated, user, clinic } = useAuthStore();
+  const location = useLocation();
   if (!isAuthenticated) return <Navigate to="/login" replace />;
+
+  if ((location.pathname === '/doctor/settings' || location.pathname === '/doctor/billing') && !user?.is_owner) {
+    return <FeatureDisabledPage />;
+  }
 
   const roles = Array.isArray(allowedRole) ? allowedRole : [allowedRole];
   if (user && !roles.includes(user.role)) {
     const home = ROLE_HOME[user.role] ?? '/login';
     return <Navigate to={home} replace />;
   }
+  const feature = featureForPath(location.pathname);
+  if (feature && clinic?.enabled_features && !clinic.enabled_features.includes(feature)) {
+    return <FeatureDisabledPage />;
+  }
   return children;
+}
+
+function featureForPath(path) {
+  const routes = [
+    ['/reception/patients', 'patients'], ['/reception/appointments', 'appointments'], ['/reception/queue', 'appointments'], ['/reception/financial', 'financial'], ['/reception/shift-end', 'financial'],
+    ['/assistant/patients', 'patients'], ['/assistant/triage', 'triage'],
+    ['/doctor/consultation', 'consultations'], ['/doctor/prescription', 'prescriptions'], ['/doctor/triage', 'triage'], ['/doctor/history', 'patients'], ['/doctor/patients', 'patients'], ['/doctor/drugs', 'drugs'], ['/doctor/templates', 'templates'], ['/doctor/reports', 'financial'], ['/doctor/billing', 'billing'],
+  ];
+  return routes.find(([prefix]) => path === prefix || path.startsWith(`${prefix}/`))?.[1] || null;
+}
+
+function FeatureDisabledPage() {
+  return (
+    <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950 p-6">
+      <div className="max-w-md rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-6 text-center">
+        <h1 className="text-lg font-semibold text-slate-900 dark:text-slate-100">Feature disabled</h1>
+        <p className="mt-2 text-sm text-slate-500">This feature is turned off for your clinic. Contact the clinic owner if you need access.</p>
+      </div>
+    </div>
+  );
 }
 
 function HomeGate() {
@@ -114,7 +142,8 @@ function DarkModeInit() {
 
 export default function App() {
   const restoreSession = useAuthStore((s) => s.restoreSession);
-  useEffect(() => { restoreSession(); }, [restoreSession]);
+  const refreshSession = useAuthStore((s) => s.refreshSession);
+  useEffect(() => { restoreSession(); refreshSession(); }, [restoreSession, refreshSession]);
 
   return (
     <>
@@ -124,7 +153,7 @@ export default function App() {
           {/* Public SaaS Routes */}
           <Route path="/" element={<HomeGate />} />
           <Route path="/login" element={<LoginPage />} />
-          <Route path="/signup" element={<SignupPage />} />
+          <Route path="/signup" element={<Navigate to="/" replace />} />
 
           {/* Super Admin */}
           <Route
@@ -183,6 +212,7 @@ export default function App() {
           >
             <Route index                         element={<React.Suspense fallback={<PageSpinner />}><DoctorDashboard /></React.Suspense>} />
             <Route path="queue"                  element={<React.Suspense fallback={<PageSpinner />}><DoctorQueue /></React.Suspense>} />
+            <Route path="triage/:visitId"        element={<React.Suspense fallback={<PageSpinner />}><AssistantTriage /></React.Suspense>} />
             <Route path="consultation/:visitId"  element={<React.Suspense fallback={<PageSpinner />}><DoctorConsultation /></React.Suspense>} />
             <Route path="history"                element={<React.Suspense fallback={<PageSpinner />}><DoctorHistory /></React.Suspense>} />
             <Route path="patients"               element={<React.Suspense fallback={<PageSpinner />}><DoctorHistory /></React.Suspense>} />

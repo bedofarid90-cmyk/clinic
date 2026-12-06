@@ -7,10 +7,12 @@
  */
 
 const jwt = require('jsonwebtoken');
+const crypto = require('crypto');
 const { getDb } = require('../database/db');
+const { parseFeatures } = require('../utils/clinicFeatures');
 
 /** @type {string} JWT secret pulled from environment variable */
-const JWT_SECRET = process.env.JWT_SECRET || 'clinic_super_secret_key_change_in_prod';
+const JWT_SECRET = process.env.JWT_SECRET;
 
 /** @type {string} JWT expiry duration */
 const JWT_EXPIRY = process.env.JWT_EXPIRY || '24h';
@@ -22,7 +24,17 @@ const JWT_EXPIRY = process.env.JWT_EXPIRY || '24h';
  * @returns {string} Signed JWT token.
  */
 function signToken(payload) {
-  return jwt.sign(payload, JWT_SECRET, { expiresIn: JWT_EXPIRY });
+  const jti = crypto.randomUUID();
+  const token = jwt.sign({ ...payload, jti }, JWT_SECRET, { expiresIn: JWT_EXPIRY });
+  const { exp } = jwt.decode(token);
+  const db = getDb();
+  db.prepare(`DELETE FROM auth_sessions WHERE expires_at <= ? OR (revoked_at IS NOT NULL AND julianday(revoked_at) < julianday('now', '-30 days'))`)
+    .run(Math.floor(Date.now() / 1000));
+  db.prepare(`
+    INSERT INTO auth_sessions (jti, user_id, clinic_id, expires_at)
+    VALUES (?, ?, ?, ?)
+  `).run(jti, payload.id, payload.clinic_id || null, exp);
+  return token;
 }
 
 /**
@@ -50,7 +62,7 @@ function auditLog({ clinicId = null, userId = null, action, entityType, entityId
 }
 
 /**
- * Express middleware that authenticates requests via JWT Bearer token (or ?token= for GET media).
+ * Express middleware that authenticates requests via JWT Bearer token and checks its live session.
  * Verifies live user and clinic status from SQLite, and attaches `req.user` and `req.clinicId`.
  */
 function authenticateToken(req, res, next) {
@@ -63,8 +75,6 @@ function authenticateToken(req, res, next) {
         return res.status(401).json({ status: 'error', message: 'Invalid Authorization header format. Use: Bearer <token>' });
       }
       token = parts[1];
-    } else if (req.method === 'GET' && typeof req.query.token === 'string') {
-      token = req.query.token;
     }
 
     if (!token) {
@@ -74,9 +84,19 @@ function authenticateToken(req, res, next) {
     const decoded = jwt.verify(token, JWT_SECRET);
     const db = getDb();
 
+    const session = decoded.jti && db.prepare(`
+      SELECT 1 FROM auth_sessions
+      WHERE jti = ? AND user_id = ? AND revoked_at IS NULL AND expires_at > ?
+    `).get(decoded.jti, decoded.id, Math.floor(Date.now() / 1000));
+    if (!session) {
+      return res.status(401).json({ status: 'error', message: 'Session is invalid or has been revoked.' });
+    }
+    req.authJti = decoded.jti;
+
     const user = db.prepare(`
-      SELECT u.id, u.clinic_id, u.username, u.email, u.role, u.full_name, u.is_active,
+      SELECT u.id, u.clinic_id, u.username, u.email, u.role, u.full_name, u.is_owner, u.is_active,
              c.name AS clinic_name, c.slug AS clinic_slug, c.plan_id,
+             c.enabled_features_json,
              c.subscription_status, c.trial_ends_at, c.current_period_end,
              c.max_users, c.max_patients, c.max_storage_mb,
              c.currency AS clinic_currency, c.is_active AS clinic_is_active
@@ -101,6 +121,7 @@ function authenticateToken(req, res, next) {
 
     req.user = user;
     req.clinicId = user.clinic_id || null;
+    req.clinicFeatures = user.clinic_id ? parseFeatures(user.enabled_features_json) : [];
     return next();
   } catch (err) {
     if (err.name === 'TokenExpiredError') {
@@ -135,6 +156,17 @@ function requireRole(...roles) {
   };
 }
 
+function requireClinicOwner(req, res, next) {
+  if (!req.user || !req.user.is_owner) {
+    return res.status(403).json({
+      status: 'error',
+      code: 'CLINIC_OWNER_REQUIRED',
+      message: 'Only the clinic owner can manage clinic settings, billing, and team accounts.',
+    });
+  }
+  return next();
+}
+
 /**
  * Ensures the request belongs to a tenant clinic (blocks super_admin from clinic-only routes
  * unless operating within a clinic context).
@@ -149,6 +181,17 @@ function requireTenant(req, res, next) {
   return next();
 }
 
+function requireClinicFeature(feature) {
+  return (req, res, next) => {
+    if (!req.clinicId) return res.status(403).json({ status: 'error', code: 'CLINIC_REQUIRED', message: 'This feature requires a clinic workspace.' });
+    const enabled = req.clinicFeatures || parseFeatures(req.user?.enabled_features_json);
+    if (!enabled.includes(feature)) {
+      return res.status(403).json({ status: 'error', code: 'FEATURE_DISABLED', feature, message: 'This feature is disabled for your clinic. Ask the clinic administrator to enable it.' });
+    }
+    return next();
+  };
+}
+
 /**
  * Enforces an active or valid-trial subscription before permitting write operations.
  */
@@ -156,12 +199,19 @@ function requireActiveSubscription(req, res, next) {
   if (!req.user || req.user.role === 'super_admin') return next();
 
   const status = req.user.subscription_status;
-  if (status === 'suspended' || status === 'cancelled') {
+  if (status === 'suspended' || status === 'cancelled' || status === 'past_due') {
     return res.status(402).json({
       status: 'error',
       code: 'SUBSCRIPTION_INACTIVE',
       message: `Your clinic subscription is ${status}. Please renew your plan in Billing.`,
     });
+  }
+
+  if (status === 'active' && req.user.current_period_end) {
+    const periodEnd = new Date(req.user.current_period_end).getTime();
+    if (!Number.isNaN(periodEnd) && Date.now() > periodEnd) {
+      return res.status(402).json({ status: 'error', code: 'SUBSCRIPTION_EXPIRED', message: 'Your subscription period has expired. Please renew to continue.' });
+    }
   }
 
   if (status === 'trialing' && req.user.trial_ends_at) {
@@ -229,7 +279,9 @@ function checkPlanLimit(resource) {
 module.exports = {
   authenticateToken,
   requireRole,
+  requireClinicOwner,
   requireTenant,
+  requireClinicFeature,
   requireActiveSubscription,
   checkPlanLimit,
   signToken,

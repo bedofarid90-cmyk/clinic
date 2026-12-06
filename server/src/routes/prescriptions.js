@@ -12,12 +12,13 @@ const {
   authenticateToken,
   requireRole,
   requireTenant,
+  requireClinicFeature,
   requireActiveSubscription,
   auditLog,
 } = require('../middleware/auth');
 
 const router = express.Router();
-router.use(authenticateToken, requireTenant);
+router.use(authenticateToken, requireTenant, requireClinicFeature('prescriptions'));
 
 /**
  * @route POST /api/v1/prescriptions
@@ -96,10 +97,10 @@ router.get('/patient/:patientId', requireRole('main_doctor'), [param('patientId'
       SELECT p.*, u.full_name as doctor_name, c.diagnosis,
              v.visit_date, a.visit_type
       FROM prescriptions p
-      LEFT JOIN users u ON p.doctor_id = u.id
-      LEFT JOIN consultations c ON p.consultation_id = c.id
-      LEFT JOIN visits v ON c.visit_id = v.id
-      LEFT JOIN appointments a ON v.appointment_id = a.id
+      LEFT JOIN users u ON p.doctor_id = u.id AND u.clinic_id = p.clinic_id
+      LEFT JOIN consultations c ON p.consultation_id = c.id AND c.clinic_id = p.clinic_id
+      LEFT JOIN visits v ON c.visit_id = v.id AND v.clinic_id = p.clinic_id
+      LEFT JOIN appointments a ON v.appointment_id = a.id AND a.clinic_id = p.clinic_id
       WHERE p.patient_id = ? AND p.clinic_id = ?
       ORDER BY p.prescribed_at DESC
     `).all(req.params.patientId, req.clinicId);
@@ -124,9 +125,9 @@ router.get('/:id', requireRole('main_doctor', 'assistant_doctor'), [param('id').
       SELECT p.*, pa.full_name as patient_name, pa.patient_code, pa.age,
              u.full_name as doctor_name, c.diagnosis
       FROM prescriptions p
-      JOIN patients pa ON p.patient_id = pa.id
-      LEFT JOIN users u ON p.doctor_id = u.id
-      LEFT JOIN consultations c ON p.consultation_id = c.id
+      JOIN patients pa ON p.patient_id = pa.id AND pa.clinic_id = p.clinic_id
+      LEFT JOIN users u ON p.doctor_id = u.id AND u.clinic_id = p.clinic_id
+      LEFT JOIN consultations c ON p.consultation_id = c.id AND c.clinic_id = p.clinic_id
       WHERE p.id = ? AND p.clinic_id = ?
     `).get(req.params.id, req.clinicId);
 
@@ -173,6 +174,8 @@ router.put('/:id', requireRole('main_doctor'), requireActiveSubscription, [
 
     const updatedItems = db.prepare('SELECT * FROM prescription_items WHERE prescription_id = ? ORDER BY sort_order, id').all(req.params.id);
 
+    auditLog({ clinicId: req.clinicId, userId: req.user.id, action: 'UPDATE_PRESCRIPTION', entityType: 'prescription', entityId: req.params.id, details: JSON.stringify({ item_count: items.length }), ipAddress: req.ip });
+
     res.json({ success: true, message: 'Prescription updated.', data: { ...prescription, items: updatedItems } });
   } catch (err) { next(err); }
 });
@@ -186,6 +189,7 @@ router.put('/:id/mark-printed', requireRole('main_doctor'), [param('id').isInt()
     const db = getDb();
     const result = db.prepare('UPDATE prescriptions SET is_printed = 1 WHERE id = ? AND clinic_id = ?').run(req.params.id, req.clinicId);
     if (result.changes === 0) return res.status(404).json({ success: false, message: 'Prescription not found.' });
+    auditLog({ clinicId: req.clinicId, userId: req.user.id, action: 'MARK_PRESCRIPTION_PRINTED', entityType: 'prescription', entityId: req.params.id, ipAddress: req.ip });
     res.json({ success: true, message: 'Marked as printed.' });
   } catch (err) { next(err); }
 });

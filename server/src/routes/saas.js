@@ -2,16 +2,19 @@
 
 /**
  * @file routes/saas.js
- * @description Public SaaS onboarding endpoints: pricing plans & clinic self-registration.
+ * @description Public plan catalog and super-admin-only clinic provisioning.
  */
 
 const express = require('express');
 const bcrypt = require('bcryptjs');
 const { body, validationResult } = require('express-validator');
 const { getDb } = require('../database/db');
-const { signToken, auditLog } = require('../middleware/auth');
+const { auditLog, authenticateToken, requireRole } = require('../middleware/auth');
+const { createRateLimit } = require('../middleware/rateLimit');
+const { parseFeatures } = require('../utils/clinicFeatures');
 
 const router = express.Router();
+const registrationRateLimit = createRateLimit({ windowMs: 60 * 60 * 1000, max: 30, message: 'Too many clinic provisioning requests. Try again later.' });
 
 /**
  * Converts a clinic name into a URL-safe slug.
@@ -46,16 +49,16 @@ router.get('/plans', (req, res, next) => {
 
 /**
  * @route POST /api/v1/saas/register
- * @desc Self-service SaaS clinic onboarding: creates Clinic + Owner (main_doctor) + 14-day Pro Trial
- * @access Public
+ * @desc Creates a clinic workspace and owner account for the authenticated platform administrator.
+ * @access super_admin
  */
-router.post('/register', [
+router.post('/register', authenticateToken, requireRole('super_admin'), registrationRateLimit, [
   body('clinic_name').trim().isLength({ min: 2 }).withMessage('Clinic name must be at least 2 characters.'),
+  body('plan_id').isIn(['starter', 'pro', 'enterprise']).withMessage('Select a valid clinic plan.'),
   body('owner_name').trim().isLength({ min: 2 }).withMessage('Doctor/Owner full name is required.'),
   body('email').isEmail().normalizeEmail().withMessage('Valid email address is required.'),
   body('username').trim().isLength({ min: 3 }).matches(/^[a-zA-Z0-9._-]+$/).withMessage('Username must be at least 3 alphanumeric characters.'),
-  body('password').isLength({ min: 6 }).withMessage('Password must be at least 6 characters.'),
-  body('plan_id').optional().isIn(['starter', 'pro', 'enterprise']),
+  body('password').isLength({ min: 12 }).withMessage('Password must be at least 12 characters.'),
 ], async (req, res, next) => {
   try {
     const errors = validationResult(req);
@@ -66,6 +69,7 @@ router.post('/register', [
     const db = getDb();
     const {
       clinic_name,
+      plan_id,
       slug: rawSlug,
       owner_name,
       email,
@@ -73,7 +77,6 @@ router.post('/register', [
       address,
       username,
       password,
-      plan_id = 'pro',
     } = req.body;
 
     const cleanEmail = email.trim().toLowerCase();
@@ -93,12 +96,14 @@ router.post('/register', [
       slug = `${slug}-${Math.floor(100 + Math.random() * 900)}`;
     }
 
-    const plan = db.prepare('SELECT * FROM subscription_plans WHERE id = ?').get(plan_id)
-      || db.prepare("SELECT * FROM subscription_plans WHERE id = 'pro'").get();
+    // Accounts are provisioned by the platform administrator after an offline
+    // payment has been confirmed. New clinics start active; there is no trial.
+    const plan = db.prepare('SELECT * FROM subscription_plans WHERE id = ? AND is_active = 1').get(plan_id);
+    if (!plan) return res.status(400).json({ success: false, message: 'Selected clinic plan is unavailable.' });
 
-    const passwordHash = await bcrypt.hash(password, 10);
+    const passwordHash = await bcrypt.hash(password, 12);
     const now = new Date();
-    const trialEndsAt = new Date(now.getTime() + 14 * 86400_000).toISOString();
+    const periodEndsAt = new Date(now.getTime() + 30 * 86400_000).toISOString();
 
     const { clinicId, userId } = db.transaction(() => {
       const clinicRes = db.prepare(`
@@ -107,7 +112,7 @@ router.post('/register', [
           prescription_header, prescription_footer,
           plan_id, subscription_status, trial_ends_at, current_period_end,
           max_users, max_patients, max_storage_mb
-        ) VALUES (?, ?, ?, ?, ?, ?, 'Obstetrics & Gynecology', ?, ?, ?, 'trialing', ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, 'Obstetrics & Gynecology', ?, ?, ?, 'active', NULL, ?, ?, ?, ?)
       `).run(
         clinic_name.trim(),
         slug,
@@ -118,8 +123,7 @@ router.post('/register', [
         `${clinic_name.trim()} — Obstetrics & Gynecology`,
         'Thank you for choosing our clinic.',
         plan.id,
-        trialEndsAt,
-        trialEndsAt,
+        periodEndsAt,
         plan.max_users,
         plan.max_patients,
         plan.max_storage_mb,
@@ -128,30 +132,32 @@ router.post('/register', [
       const newClinicId = clinicRes.lastInsertRowid;
 
       const userRes = db.prepare(`
-        INSERT INTO users (clinic_id, username, email, password_hash, role, full_name)
-        VALUES (?, ?, ?, ?, 'main_doctor', ?)
+        INSERT INTO users (clinic_id, username, email, password_hash, role, full_name, is_owner)
+        VALUES (?, ?, ?, ?, 'main_doctor', ?, 1)
       `).run(newClinicId, cleanUsername, cleanEmail, passwordHash, owner_name.trim());
 
       db.prepare(`
         INSERT INTO subscription_invoices (
-          clinic_id, plan_id, amount, currency, status, billing_period_start, billing_period_end, notes
-        ) VALUES (?, ?, 0, ?, 'trial', ?, ?, '14-Day Free Trial Started')
-      `).run(newClinicId, plan.id, plan.currency, now.toISOString(), trialEndsAt);
+          clinic_id, plan_id, amount, currency, status, billing_period_start,
+          billing_period_end, paid_at, notes
+        ) VALUES (?, ?, ?, ?, 'paid', ?, ?, ?, 'Offline payment confirmed by platform administrator')
+      `).run(newClinicId, plan.id, plan.price_monthly, plan.currency, now.toISOString(), periodEndsAt, now.toISOString());
 
       return { clinicId: newClinicId, userId: userRes.lastInsertRowid };
     })();
 
     const clinic = db.prepare('SELECT * FROM clinics WHERE id = ?').get(clinicId);
+    clinic.enabled_features = parseFeatures(clinic.enabled_features_json);
+    delete clinic.enabled_features_json;
     const userPayload = {
       id: userId,
       clinic_id: clinicId,
       username: cleanUsername,
       email: cleanEmail,
       role: 'main_doctor',
+      is_owner: true,
       full_name: owner_name.trim(),
     };
-
-    const token = signToken(userPayload);
 
     auditLog({
       clinicId,
@@ -159,15 +165,14 @@ router.post('/register', [
       action: 'SAAS_CLINIC_REGISTERED',
       entityType: 'clinics',
       entityId: clinicId,
-      details: JSON.stringify({ slug, plan_id: plan.id }),
+      details: JSON.stringify({ slug, plan_id: plan.id, payment_amount: plan.price_monthly, payment_method: 'offline_admin_confirmed' }),
       ipAddress: req.ip,
     });
 
     res.status(201).json({
       status: 'success',
-      message: 'Clinic workspace created! Your 14-day free trial is active.',
+      message: 'Clinic workspace created and subscription activated.',
       data: {
-        token,
         user: userPayload,
         clinic,
       },

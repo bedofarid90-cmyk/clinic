@@ -7,7 +7,7 @@ import React, { useState, useEffect } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { useForm } from 'react-hook-form';
 import toast from 'react-hot-toast';
-import { Plus, Calendar, Search, XCircle } from 'lucide-react';
+import { Plus, Calendar, Search, XCircle, DollarSign, RotateCcw } from 'lucide-react';
 import { api } from '../../api/index';
 import { useAuthStore } from '../../store/authStore';
 import { Button } from '../../components/ui/Button';
@@ -16,7 +16,10 @@ import { Select } from '../../components/ui/Select';
 import { Modal } from '../../components/ui/Modal';
 import { Badge } from '../../components/ui/Badge';
 import { getStatusColor, getStatusLabel, getVisitTypeLabel } from '../../utils/formatters';
+import { clinicDate } from '../../utils/clinicTime';
 import dayjs from 'dayjs';
+import { useLanguage } from '../../utils/LanguageContext';
+import { useConfirm } from '../../components/ui/ConfirmProvider';
 
 const VISIT_TYPES = [
   { value: 'new_consultation', label: 'New Consultation' },
@@ -27,11 +30,20 @@ const VISIT_TYPES = [
 
 export default function ReceptionAppointments() {
   const qc = useQueryClient();
+  const { t } = useLanguage();
+  const confirm = useConfirm();
   const { clinic } = useAuthStore();
-  const [date, setDate] = useState(dayjs().format('YYYY-MM-DD'));
+  const [date, setDate] = useState(clinicDate(clinic?.timezone));
   const [showBook, setShowBook] = useState(false);
   const [patientSearch, setPatientSearch] = useState('');
   const [selectedPatient, setSelectedPatient] = useState(null);
+  const [paymentAppointment, setPaymentAppointment] = useState(null);
+  const [paymentAmount, setPaymentAmount] = useState('');
+  const [paymentMethod, setPaymentMethod] = useState('cash');
+  const [refundAppointment, setRefundAppointment] = useState(null);
+  const [refundPaymentId, setRefundPaymentId] = useState('');
+  const [refundAmount, setRefundAmount] = useState('');
+  const [refundReason, setRefundReason] = useState('');
 
   const { data: apptData, isLoading } = useQuery({
     queryKey: ['appointments', { date }],
@@ -44,6 +56,13 @@ export default function ReceptionAppointments() {
     queryFn: () => api.patients.getAll({ search: patientSearch, limit: 8 }),
     enabled: patientSearch.length > 1,
   });
+
+  const { data: refundableData, isLoading: loadingRefundable } = useQuery({
+    queryKey: ['financial', 'refundable', refundAppointment?.patient_id],
+    queryFn: () => api.financial.getRefundablePayments(refundAppointment.patient_id),
+    enabled: Boolean(refundAppointment?.patient_id),
+  });
+  const refundablePayments = (refundableData?.data || []).filter(p => Number(p.appointment_id) === Number(refundAppointment?.id));
 
   const { register, handleSubmit, reset, watch, setValue, formState: { errors } } = useForm({
     defaultValues: {
@@ -71,33 +90,74 @@ export default function ReceptionAppointments() {
   const bookAppt = useMutation({
     mutationFn: (d) => api.appointments.create({ ...d, patient_id: selectedPatient.id }),
     onSuccess: () => {
-      toast.success('Appointment booked!');
+      toast.success(t('Appointment booked!'));
       qc.invalidateQueries({ queryKey: ['appointments'] });
       setShowBook(false);
       setSelectedPatient(null);
       setPatientSearch('');
       reset({ visit_type: 'new_consultation', appointment_date: date, appointment_time: '', service_fee: clinic?.default_consultation_fee ?? 350, notes: '' });
     },
-    onError: (err) => toast.error(err?.response?.data?.message || err.message || 'Booking failed'),
+    onError: (err) => toast.error(err?.response?.data?.message || err.message || t('Booking failed')),
   });
 
   const checkIn = useMutation({
     mutationFn: (id) => api.appointments.updateStatus(id, 'checked_in'),
     onSuccess: () => {
-      toast.success('Patient checked in!');
+      toast.success(t('Patient checked in!'));
       qc.invalidateQueries({ queryKey: ['appointments'] });
       qc.invalidateQueries({ queryKey: ['queue'] });
     },
-    onError: (err) => toast.error(err?.response?.data?.message || err.message),
+    onError: (err) => toast.error(err?.response?.data?.message || err.message || t('Check-in failed')),
   });
 
   const cancelAppt = useMutation({
     mutationFn: (id) => api.appointments.cancel(id),
     onSuccess: () => {
-      toast.success('Appointment cancelled');
+      toast.success(t('Appointment cancelled'));
       qc.invalidateQueries({ queryKey: ['appointments'] });
     },
-    onError: (err) => toast.error(err?.response?.data?.message || err.message),
+    onError: (err) => toast.error(err?.response?.data?.message || err.message || t('Cancellation failed')),
+  });
+
+  const recordAppointmentPayment = useMutation({
+    mutationFn: () => api.financial.record({
+      patient_id: paymentAppointment.patient_id,
+      appointment_id: paymentAppointment.id,
+      service_type: paymentAppointment.visit_type,
+      amount: Number(paymentAmount),
+      payment_method: paymentMethod,
+    }),
+    onSuccess: () => {
+      toast.success(t('Payment recorded!'));
+      setPaymentAppointment(null);
+      setPaymentAmount('');
+      qc.invalidateQueries({ queryKey: ['appointments'] });
+      qc.invalidateQueries({ queryKey: ['financial'] });
+      qc.invalidateQueries({ queryKey: ['queue'] });
+    },
+    onError: (err) => toast.error(err?.response?.data?.message || t('Failed to record payment')),
+  });
+
+  const refundAppointmentPayment = useMutation({
+    mutationFn: () => api.financial.record({
+      patient_id: refundAppointment.patient_id,
+      appointment_id: refundAppointment.id,
+      is_refund: true,
+      refund_of_id: Number(refundPaymentId),
+      refund_amount: Number(refundAmount),
+      refund_reason: refundReason.trim(),
+    }),
+    onSuccess: () => {
+      toast.success(t('Refund recorded!'));
+      setRefundAppointment(null);
+      setRefundPaymentId('');
+      setRefundAmount('');
+      setRefundReason('');
+      qc.invalidateQueries({ queryKey: ['appointments'] });
+      qc.invalidateQueries({ queryKey: ['financial'] });
+      qc.invalidateQueries({ queryKey: ['queue'] });
+    },
+    onError: err => toast.error(err?.response?.data?.message || t('Failed to record refund')),
   });
 
   const appointments = apptData?.data || [];
@@ -106,14 +166,14 @@ export default function ReceptionAppointments() {
   return (
     <div className="space-y-5 animate-fade-in">
       <div className="flex items-center justify-between flex-wrap gap-3">
-        <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100">Appointments</h1>
-        <Button size="sm" leftIcon={<Plus size={14} />} onClick={() => setShowBook(true)}>Book Appointment</Button>
+        <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100">{t('Appointments')}</h1>
+        <Button size="sm" leftIcon={<Plus size={14} />} onClick={() => setShowBook(true)}>{t('Book Appointment')}</Button>
       </div>
 
       <div className="flex items-center gap-3 flex-wrap">
         <Input type="date" value={date} onChange={e => setDate(e.target.value)} className="w-48" />
-        <Button variant="outline" size="sm" onClick={() => setDate(dayjs().format('YYYY-MM-DD'))}>Today</Button>
-        <span className="text-sm text-slate-500">{appointments.length} appointment{appointments.length !== 1 ? 's' : ''}</span>
+        <Button variant="outline" size="sm" onClick={() => setDate(clinicDate(clinic?.timezone))}>{t('Today')}</Button>
+        <span className="text-sm text-slate-500">{appointments.length} {t('Appointments')}</span>
       </div>
 
       <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700 overflow-x-auto">
@@ -128,8 +188,8 @@ export default function ReceptionAppointments() {
           <table className="w-full text-sm">
             <thead className="bg-slate-50 dark:bg-slate-800 text-xs font-semibold text-slate-600 dark:text-slate-400 uppercase tracking-wide">
               <tr>
-                {['Time', 'Patient', 'Code', 'Type', 'Fee', 'Status', 'Action'].map(h => (
-                  <th key={h} className="px-4 py-3 text-left">{h}</th>
+                {['Time', 'Patient', 'Code', 'Type', 'Fee', 'Payment', 'Status', 'Action'].map(h => (
+                  <th key={h} className="px-4 py-3 text-left">{t(h)}</th>
                 ))}
               </tr>
             </thead>
@@ -140,11 +200,42 @@ export default function ReceptionAppointments() {
                   <td className="px-4 py-3 font-medium text-slate-900 dark:text-slate-100">{a.patient_name}</td>
                   <td className="px-4 py-3 text-xs font-mono text-primary-600 dark:text-primary-400">{a.patient_code}</td>
                   <td className="px-4 py-3">
-                    <Badge variant="default" size="sm">{getVisitTypeLabel(a.visit_type)}</Badge>
+                    <Badge variant="default" size="sm">{t(getVisitTypeLabel(a.visit_type))}</Badge>
                   </td>
                   <td className="px-4 py-3 text-slate-500">{clinic?.currency || 'EGP'} {a.service_fee || 0}</td>
                   <td className="px-4 py-3">
-                    <Badge className={getStatusColor(a.status)} size="sm" dot>{getStatusLabel(a.status)}</Badge>
+                    <div className="flex items-center gap-2">
+                      <Badge variant={a.payment_status === 'paid' ? 'success' : a.payment_status === 'partial' ? 'warning' : 'danger'} size="sm" dot>
+                        {t(a.payment_status || 'unpaid')}
+                      </Badge>
+                      {Number(a.remaining_balance) > 0 && (
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          leftIcon={<DollarSign size={12} />}
+                          onClick={() => {
+                            setPaymentAppointment(a);
+                            setPaymentAmount(String(a.remaining_balance));
+                            setPaymentMethod('cash');
+                          }}
+                        >
+                          {t(a.paid_amount > 0 ? 'Collect Remainder' : 'Record Payment')}
+                        </Button>
+                      )}
+                      {Number(a.paid_amount) > 0 && (
+                        <Button size="xs" variant="danger" leftIcon={<RotateCcw size={12} />} onClick={() => {
+                          setRefundAppointment(a);
+                          setRefundPaymentId('');
+                          setRefundAmount('');
+                          setRefundReason('');
+                        }}>
+                          {t('Refund')}
+                        </Button>
+                      )}
+                    </div>
+                  </td>
+                  <td className="px-4 py-3">
+                    <Badge className={getStatusColor(a.status)} size="sm" dot>{t(getStatusLabel(a.status))}</Badge>
                   </td>
                   <td className="px-4 py-3">
                     <div className="flex items-center gap-2">
@@ -153,11 +244,12 @@ export default function ReceptionAppointments() {
                           Check In
                         </Button>
                       )}
-                      {['booked', 'checked_in'].includes(a.status) && (
+                      {['booked', 'checked_in', 'in_triage', 'ready_for_doctor'].includes(a.status) && (
                         <button
-                          onClick={() => { if (confirm('Cancel this appointment?')) cancelAppt.mutate(a.id); }}
+                          disabled={cancelAppt.isPending}
+                          onClick={async () => { if (await confirm(t('Cancel this appointment?'))) cancelAppt.mutate(a.id); }}
                           className="text-slate-400 hover:text-red-500 p-1"
-                          title="Cancel appointment"
+                          title={t('Cancel appointment')}
                         >
                           <XCircle size={15} />
                         </button>
@@ -174,16 +266,16 @@ export default function ReceptionAppointments() {
       <Modal
         isOpen={showBook}
         onClose={() => { setShowBook(false); setSelectedPatient(null); setPatientSearch(''); reset(); }}
-        title="Book New Appointment"
+        title={t('Book New Appointment')}
         size="md"
       >
         <div className="space-y-4">
           {!selectedPatient ? (
             <div>
               <Input
-                label="Search Patient"
+                label={t('Search Patient')}
                 required
-                placeholder="Name, phone, or patient code..."
+                placeholder={t('Name, phone, or patient code...')}
                 leftAddon={<Search size={14} />}
                 value={patientSearch}
                 onChange={e => setPatientSearch(e.target.value)}
@@ -210,7 +302,7 @@ export default function ReceptionAppointments() {
                 <p className="text-xs text-primary-600 dark:text-primary-400">{selectedPatient.patient_code} · {selectedPatient.phone}</p>
               </div>
               <button type="button" onClick={() => setSelectedPatient(null)} className="text-xs text-primary-600 hover:text-primary-800">
-                Change
+                {t('Change')}
               </button>
             </div>
           )}
@@ -218,34 +310,106 @@ export default function ReceptionAppointments() {
           {selectedPatient && (
             <form onSubmit={handleSubmit(d => bookAppt.mutate(d))} className="space-y-3">
               <Select
-                label="Visit Type"
+                label={t('Visit Type')}
                 required
-                options={VISIT_TYPES}
+                options={VISIT_TYPES.map(option => ({ ...option, label: t(option.label) }))}
                 error={errors.visit_type?.message}
-                {...register('visit_type', { required: 'Visit type required' })}
+                {...register('visit_type', { required: t('Visit type required') })}
               />
               <div className="grid grid-cols-2 gap-3">
-                <Input label="Date" type="date" required {...register('appointment_date', { required: true })} />
-                <Input label="Time" type="time" {...register('appointment_time')} />
+                <Input label={t('Date')} type="date" required {...register('appointment_date', { required: true })} />
+                <div>
+                  <Input label={t('Time')} type="time" {...register('appointment_time')} />
+                  <p className="mt-1 text-xs text-slate-500">{t('Leave blank if the appointment has no set time.')}</p>
+                </div>
               </div>
               <Input
-                label={`Service Fee (${clinic?.currency || 'EGP'})`}
+                label={`${t('Service Fee')} (${clinic?.currency || 'EGP'})`}
                 type="number"
                 min="0"
                 step="10"
                 placeholder="e.g. 350"
                 {...register('service_fee', { valueAsNumber: true })}
               />
-              <Input label="Notes" placeholder="Optional notes..." {...register('notes')} />
+              <Input label={t('Notes')} placeholder={t('Optional notes...')} {...register('notes')} />
               <div className="flex justify-end gap-3 pt-2 border-t border-slate-200 dark:border-slate-700">
                 <Button type="button" variant="secondary" onClick={() => { setShowBook(false); setSelectedPatient(null); reset(); }}>
-                  Cancel
+                  {t('Cancel')}
                 </Button>
-                <Button type="submit" loading={bookAppt.isPending}>Book Appointment</Button>
+                <Button type="submit" loading={bookAppt.isPending}>{t('Book Appointment')}</Button>
               </div>
             </form>
           )}
         </div>
+      </Modal>
+
+      <Modal isOpen={Boolean(refundAppointment)} onClose={() => setRefundAppointment(null)} title={t('Refund Appointment Payment')} size="sm">
+        {refundAppointment && (
+          <form onSubmit={e => { e.preventDefault(); refundAppointmentPayment.mutate(); }} className="space-y-4">
+            <div className="rounded-lg bg-slate-50 dark:bg-slate-800 p-3 text-sm">
+              <p className="font-semibold">{refundAppointment.patient_name}</p>
+              <p className="text-xs text-slate-500">{t('Appointment')}: {refundAppointment.appointment_time || refundAppointment.appointment_date}</p>
+            </div>
+            {loadingRefundable ? <p className="text-sm text-slate-500">{t('Loading refundable payments...')}</p> : refundablePayments.length === 0 ? (
+              <p className="text-sm text-amber-600">{t('No refundable payments for this appointment.')}</p>
+            ) : (
+              <>
+                <Select label={t('Original Payment')} required value={refundPaymentId} onChange={e => {
+                  const selected = refundablePayments.find(p => String(p.id) === e.target.value);
+                  setRefundPaymentId(e.target.value);
+                  setRefundAmount(selected ? String(selected.refundable_amount) : '');
+                }} options={[{ value: '', label: t('Select a payment') }, ...refundablePayments.map(p => ({ value: String(p.id), label: `#${p.id} · ${clinic?.currency || 'EGP'} ${p.refundable_amount} ${t('remaining')}` }))]} />
+                <Input label={`${t('Refund Amount (EGP)')} (${clinic?.currency || 'EGP'})`} type="number" min="0.01" max={refundablePayments.find(p => String(p.id) === refundPaymentId)?.refundable_amount || 0} step="0.01" required value={refundAmount} onChange={e => setRefundAmount(e.target.value)} />
+                <Input label={t('Refund Reason')} required maxLength={500} value={refundReason} onChange={e => setRefundReason(e.target.value)} />
+                <div className="flex justify-end gap-2 border-t pt-3 dark:border-slate-700">
+                  <Button type="button" variant="secondary" onClick={() => setRefundAppointment(null)}>{t('Cancel')}</Button>
+                  <Button type="submit" variant="danger" loading={refundAppointmentPayment.isPending} disabled={!refundPaymentId || !(Number(refundAmount) > 0)}>{t('Confirm Refund')}</Button>
+                </div>
+              </>
+            )}
+          </form>
+        )}
+      </Modal>
+
+      <Modal
+        isOpen={Boolean(paymentAppointment)}
+        onClose={() => { setPaymentAppointment(null); setPaymentAmount(''); }}
+        title={t('Record Payment')}
+        size="sm"
+      >
+        {paymentAppointment && (
+          <form onSubmit={e => { e.preventDefault(); recordAppointmentPayment.mutate(); }} className="space-y-4">
+            <div className="rounded-lg bg-slate-50 dark:bg-slate-800 p-3 text-sm">
+              <p className="font-semibold text-slate-900 dark:text-slate-100">{paymentAppointment.patient_name}</p>
+              <p className="text-xs text-slate-500">{t('Appointment')}: {paymentAppointment.appointment_time || paymentAppointment.appointment_date}</p>
+              <p className="text-xs text-slate-500">{t('Remaining Balance')}: {clinic?.currency || 'EGP'} {paymentAppointment.remaining_balance}</p>
+            </div>
+            <Input
+              label={`${t('Amount (EGP)')} (${clinic?.currency || 'EGP'})`}
+              type="number"
+              min="0.01"
+              max={paymentAppointment.remaining_balance}
+              step="0.01"
+              value={paymentAmount}
+              onChange={e => setPaymentAmount(e.target.value)}
+              required
+            />
+            <Select
+              label={t('Payment Method')}
+              value={paymentMethod}
+              onChange={e => setPaymentMethod(e.target.value)}
+              options={[
+                { value: 'cash', label: t('Cash') },
+                { value: 'card', label: t('Card') },
+                { value: 'insurance', label: t('Insurance') },
+              ]}
+            />
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-700">
+              <Button type="button" variant="secondary" onClick={() => setPaymentAppointment(null)}>{t('Cancel')}</Button>
+              <Button type="submit" loading={recordAppointmentPayment.isPending}>{t('Confirm Payment')}</Button>
+            </div>
+          </form>
+        )}
       </Modal>
     </div>
   );

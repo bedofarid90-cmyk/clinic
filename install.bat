@@ -77,14 +77,11 @@ echo  1. Edit server\.env and change JWT_SECRET to a random string
 echo  2. Run: start-server.bat  (to start the API server)
 echo  3. Run: start-client.bat  (to start the web UI on this machine)
 echo  4. Find your IP with: ipconfig
-echo  5. On client machines, set VITE_API_BASE_URL=http://YOUR_IP:3001
+echo  5. On client machines, set VITE_API_URL=http://YOUR_IP:3001
 echo.
-echo Default login credentials:
-echo   doctor     / doctor123
-echo   assistant  / assistant123
-echo   reception  / reception123
-echo.
-echo IMPORTANT: Change all passwords after first login!
+echo Demo credentials are disabled by default.
+echo Enable SEED_DEMO_ACCOUNTS=true only for disposable development databases.
+echo Production requires a unique JWT_SECRET and a one-time super-admin bootstrap password.
 echo.
 pause
 GOTO END
@@ -100,7 +97,7 @@ echo [CLIENT] Installing client dependencies...
 cd /d "%~dp0client"
 
 REM Create .env for client pointing to server
-echo VITE_API_BASE_URL=http://%SERVER_IP%:3001 > .env
+echo VITE_API_URL=http://%SERVER_IP%:3001 > .env
 
 call npm install
 IF %ERRORLEVEL% NEQ 0 (

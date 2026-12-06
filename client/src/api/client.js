@@ -4,9 +4,19 @@
 
 import axios from 'axios';
 import toast from 'react-hot-toast';
+import { translateUiText } from '../utils/LanguageContext';
 
-export const API_ROOT = import.meta.env.VITE_API_URL || 'http://localhost:3001';
+export const API_ROOT = (import.meta.env.VITE_API_URL || import.meta.env.VITE_API_BASE_URL || 'http://localhost:3001').replace(/\/+$/, '');
 export const API_BASE = `${API_ROOT}/api/v1`;
+
+export function getStoredAuthToken() {
+  try {
+    const rawToken = sessionStorage.getItem('clinic_token') ?? localStorage.getItem('clinic_token');
+    return JSON.parse(rawToken ?? 'null');
+  } catch {
+    return null;
+  }
+}
 
 const client = axios.create({
   baseURL: API_BASE,
@@ -19,8 +29,16 @@ const client = axios.create({
 
 client.interceptors.request.use(
   (config) => {
+    if (typeof FormData !== 'undefined' && config.data instanceof FormData) {
+      if (typeof config.headers?.delete === 'function') config.headers.delete('Content-Type');
+      else if (config.headers) {
+        for (const key of Object.keys(config.headers)) {
+          if (key.toLowerCase() === 'content-type') delete config.headers[key];
+        }
+      }
+    }
     try {
-      const token = JSON.parse(localStorage.getItem('clinic_token') ?? 'null');
+      const token = getStoredAuthToken();
       if (token) {
         config.headers.Authorization = `Bearer ${token}`;
       }
@@ -39,9 +57,12 @@ client.interceptors.response.use(
   (error) => {
     const status = error?.response?.status;
     const message = error?.response?.data?.message;
+    if (typeof message === 'string') {
+      error.response.data.message = translateUiText(message);
+    }
 
     if (!error.response) {
-      toast.error('Unable to connect to the server. Please check your connection.');
+      toast.error(translateUiText('Unable to connect to the server. Please check your connection.'));
       return Promise.reject(error);
     }
 
@@ -50,10 +71,13 @@ client.interceptors.response.use(
         const publicPaths = ['/login', '/signup', '/'];
         if (!redirecting401 && !publicPaths.includes(window.location.pathname)) {
           redirecting401 = true;
-          toast.error('Session expired. Please sign in again.');
+          toast.error(translateUiText('Session expired. Please sign in again.'));
           localStorage.removeItem('clinic_token');
           localStorage.removeItem('clinic_user');
           localStorage.removeItem('clinic_tenant');
+          sessionStorage.removeItem('clinic_token');
+          sessionStorage.removeItem('clinic_user');
+          sessionStorage.removeItem('clinic_tenant');
           setTimeout(() => {
             redirecting401 = false;
             window.location.href = '/login';
@@ -63,11 +87,11 @@ client.interceptors.response.use(
       }
 
       case 402:
-        toast.error(message ?? 'Subscription limit reached. Please upgrade your plan.');
+        toast.error(translateUiText(message ?? 'Subscription limit reached. Please upgrade your plan.'));
         break;
 
       case 403:
-        toast.error(message ?? 'Access denied.');
+        toast.error(translateUiText(message ?? 'Access denied.'));
         break;
 
       case 404:
@@ -77,12 +101,12 @@ client.interceptors.response.use(
       case 500:
       case 502:
       case 503:
-        toast.error(message ?? 'Server error occurred. Please try again later.');
+        toast.error(translateUiText(message ?? 'Server error occurred. Please try again later.'));
         break;
 
       default:
         if (status >= 400 && message) {
-          toast.error(message);
+          toast.error(translateUiText(message));
         }
         break;
     }

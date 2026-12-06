@@ -1,122 +1,73 @@
-/**
- * @file utils/backup.js
- * @description Automated database and file backup utility.
- * Creates compressed ZIP archives of the SQLite database and uploads folder.
- * Scheduled to run daily at midnight, keeps last 30 backups.
- * Can also be run manually: node src/utils/backup.js
- */
+'use strict';
 
+/** Create a consistent SQLite snapshot and ZIP it with uploaded files. */
 const path = require('path');
 const fs = require('fs');
+const os = require('os');
 const archiver = require('archiver');
 const dayjs = require('dayjs');
+const { getDb, getDbPath } = require('../database/db');
 
-// Resolve DB path the same way db.js does
-const DB_PATH = process.env.DB_PATH
-  ? require('path').resolve(process.env.DB_PATH)
-  : path.join(__dirname, '..', '..', 'data', 'clinic.db');
+const resolvePaths = () => ({
+  backupDir: process.env.BACKUP_PATH ? path.resolve(process.env.BACKUP_PATH) : path.join(__dirname, '..', '..', 'backups'),
+  uploadDir: process.env.UPLOAD_PATH ? path.resolve(process.env.UPLOAD_PATH) : path.join(__dirname, '..', '..', 'uploads'),
+});
 
-const BACKUP_DIR = process.env.BACKUP_PATH
-  ? path.resolve(process.env.BACKUP_PATH)
-  : path.join(__dirname, '..', '..', 'backups');
-
-const UPLOAD_DIR = process.env.UPLOAD_PATH
-  ? path.resolve(process.env.UPLOAD_PATH)
-  : path.join(__dirname, '..', '..', 'uploads');
-
-const MAX_BACKUPS = 30; // Keep last 30 backups
-
-/**
- * Creates a timestamped ZIP backup of the database and uploads directory.
- * 
- * @returns {Promise<string>} Path to the created backup file
- */
 async function createBackup() {
-  // Ensure backup directory exists
-  if (!fs.existsSync(BACKUP_DIR)) {
-    fs.mkdirSync(BACKUP_DIR, { recursive: true });
-  }
-
-  const timestamp = dayjs().format('YYYY-MM-DD_HH-mm-ss');
+  const { backupDir, uploadDir } = resolvePaths();
+  await fs.promises.mkdir(backupDir, { recursive: true });
+  const timestamp = `${dayjs().format('YYYY-MM-DD_HH-mm-ss')}-${String(Date.now() % 1000).padStart(3, '0')}`;
   const backupFilename = `clinic_backup_${timestamp}.zip`;
-  const backupPath = path.join(BACKUP_DIR, backupFilename);
+  const backupPath = path.join(backupDir, backupFilename);
+  const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'clinic-db-backup-'));
+  const snapshotPath = path.join(tempDir, 'clinic.db');
+  let completed = false;
 
-  console.log(`[Backup] Starting backup: ${backupFilename}`);
-
-  return new Promise((resolve, reject) => {
-    const output = fs.createWriteStream(backupPath);
-    const archive = archiver('zip', { zlib: { level: 6 } });
-
-    output.on('close', () => {
-      const sizeMB = (archive.pointer() / 1024 / 1024).toFixed(2);
-      console.log(`[Backup] Completed: ${backupFilename} (${sizeMB} MB)`);
-      resolve(backupPath);
-    });
-
-    archive.on('error', (err) => {
-      console.error('[Backup] Archive error:', err.message);
-      reject(err);
-    });
-
-    archive.pipe(output);
-
-    // Add the SQLite database file
-    if (fs.existsSync(DB_PATH)) {
-      archive.file(DB_PATH, { name: 'clinic.db' });
-    }
-
-    // Add the entire uploads directory
-    if (fs.existsSync(UPLOAD_DIR)) {
-      archive.directory(UPLOAD_DIR, 'uploads');
-    }
-
-    archive.finalize();
-  });
-}
-
-/**
- * Removes old backups, keeping only the most recent MAX_BACKUPS.
- * 
- * @returns {void}
- */
-function pruneOldBackups() {
-  if (!fs.existsSync(BACKUP_DIR)) return;
-
-  const files = fs.readdirSync(BACKUP_DIR)
-    .filter(f => f.startsWith('clinic_backup_') && f.endsWith('.zip'))
-    .map(f => ({
-      name: f,
-      path: path.join(BACKUP_DIR, f),
-      mtime: fs.statSync(path.join(BACKUP_DIR, f)).mtime,
-    }))
-    .sort((a, b) => b.mtime - a.mtime); // Newest first
-
-  const toDelete = files.slice(MAX_BACKUPS);
-  for (const file of toDelete) {
-    fs.unlinkSync(file.path);
-    console.log(`[Backup] Pruned old backup: ${file.name}`);
-  }
-}
-
-/**
- * Runs a complete backup cycle: create backup, then prune old ones.
- * 
- * @returns {Promise<void>}
- */
-async function runBackup() {
   try {
-    await createBackup();
-    pruneOldBackups();
-  } catch (err) {
-    console.error('[Backup] Backup failed:', err.message);
+    // better-sqlite3 online backup includes committed WAL content consistently.
+    if (!fs.existsSync(getDbPath())) throw new Error(`Database file not found: ${getDbPath()}`);
+    await getDb().backup(snapshotPath);
+    await new Promise((resolve, reject) => {
+      const output = fs.createWriteStream(backupPath, { flags: 'wx' });
+      const archive = archiver('zip', { zlib: { level: 6 } });
+      let settled = false;
+      const fail = err => {
+        if (settled) return;
+        settled = true;
+        archive.destroy();
+        output.destroy();
+        reject(err);
+      };
+      output.on('close', () => { if (!settled) { settled = true; resolve(); } });
+      output.on('error', fail);
+      archive.on('error', fail);
+      archive.on('warning', err => { if (err.code === 'ENOENT') console.warn('[Backup] Skipped missing file:', err.path); else fail(err); });
+      archive.pipe(output);
+      archive.file(snapshotPath, { name: 'clinic.db' });
+      if (fs.existsSync(uploadDir)) archive.directory(uploadDir, 'uploads');
+      archive.finalize();
+    });
+    completed = true;
+    console.log(`[Backup] Completed: ${backupFilename}`);
+    return backupPath;
+  } finally {
+    await fs.promises.rm(tempDir, { recursive: true, force: true });
+    if (!completed) await fs.promises.rm(backupPath, { force: true });
   }
 }
 
-// ── If run directly as a script (manual backup) ───────────────
+function pruneOldBackups() {
+  // Retention is intentionally unlimited: clinic records and recovery points are never
+  // removed automatically. Operators may add storage, but must not age-prune backups.
+  return 0;
+}
+
+async function runBackup() {
+  return createBackup();
+}
+
 if (require.main === module) {
-  // Load env variables if .env file exists
-  try { require('dotenv').config({ path: path.join(__dirname, '..', '..', '.env') }); } catch {}
-  
+  require('dotenv').config({ path: path.join(__dirname, '..', '..', '.env') });
   runBackup().then(() => {
     console.log('[Backup] Manual backup complete.');
     process.exit(0);

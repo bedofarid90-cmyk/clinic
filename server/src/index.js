@@ -24,6 +24,7 @@ const authRoutes         = require('./routes/auth');
 const saasRoutes         = require('./routes/saas');
 const clinicRoutes       = require('./routes/clinic');
 const superAdminRoutes   = require('./routes/superAdmin');
+const platformUpdatesRoutes = require('./routes/platformUpdates');
 const patientRoutes      = require('./routes/patients');
 const appointmentRoutes  = require('./routes/appointments');
 const visitRoutes        = require('./routes/visits');
@@ -48,28 +49,30 @@ const configuredOrigins = (process.env.CORS_ORIGINS || '')
   .map(s => s.trim())
   .filter(Boolean);
 
+if (configuredOrigins.includes('*')) {
+  throw new Error('CORS_ORIGINS cannot contain * while credentialed requests are enabled. Configure exact origins instead.');
+}
+
+function isAllowedLocalOrigin(origin) {
+  let parsed;
+  try { parsed = new URL(origin); } catch { return false; }
+  if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password || parsed.origin !== origin) return false;
+  const host = parsed.hostname.toLowerCase();
+  if (['localhost', '127.0.0.1', '[::1]'].includes(host)) return true;
+  const octets = host.split('.').map(Number);
+  if (octets.length !== 4 || octets.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  return octets[0] === 10 || (octets[0] === 192 && octets[1] === 168) ||
+    (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31);
+}
+
 app.use(cors({
   origin: (origin, callback) => {
     if (!origin) return callback(null, true);
-    if (configuredOrigins.includes('*') || configuredOrigins.includes(origin)) {
+    if (configuredOrigins.includes(origin)) {
       return callback(null, true);
     }
-    if (origin.includes('localhost') || origin.includes('127.0.0.1')) {
-      return callback(null, true);
-    }
-    const lanPatterns = [
-      /^https?:\/\/192\.168\.\d{1,3}\.\d{1,3}/,
-      /^https?:\/\/10\.\d{1,3}\.\d{1,3}\.\d{1,3}/,
-      /^https?:\/\/172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}/,
-    ];
-    if (lanPatterns.some(pattern => pattern.test(origin))) {
-      return callback(null, true);
-    }
-    // In SaaS dev/default mode without explicit CORS_ORIGINS, allow if NODE_ENV !== 'production'
-    if (process.env.NODE_ENV !== 'production') {
-      return callback(null, true);
-    }
-    return callback(new Error('Not allowed by CORS'));
+    if (isAllowedLocalOrigin(origin)) return callback(null, true);
+    return callback(null, false);
   },
   credentials: true,
 }));
@@ -88,6 +91,7 @@ app.use('/api/v1/auth',          authRoutes);
 app.use('/api/v1/saas',          saasRoutes);
 app.use('/api/v1/clinic',        clinicRoutes);
 app.use('/api/v1/super-admin',   superAdminRoutes);
+app.use('/api/v1/platform-updates', platformUpdatesRoutes);
 app.use('/api/v1/patients',      patientRoutes);
 app.use('/api/v1/appointments',  appointmentRoutes);
 app.use('/api/v1/visits',        visitRoutes);
@@ -121,6 +125,10 @@ app.use(errorHandler);
 
 async function startServer() {
   try {
+    if (!process.env.JWT_SECRET || process.env.JWT_SECRET.length < 32 || /replace_with|change_me|set_a_unique|clinic_super_secret/i.test(process.env.JWT_SECRET)) {
+      throw new Error('Set JWT_SECRET to a unique random value of at least 32 characters before starting the server.');
+    }
+
     runMigrations();
 
     const server = http.createServer(app);
@@ -139,8 +147,8 @@ async function startServer() {
 
     cron.schedule('0 0 * * *', async () => {
       console.log('[Cron] Running scheduled daily backup...');
-      await runBackup();
-    });
+      try { await runBackup(); } catch (err) { console.error('[Cron] Backup failed:', err); }
+    }, { timezone: process.env.CLINIC_TIMEZONE || 'Africa/Cairo' });
 
     const gracefulShutdown = (signal) => {
       console.log(`\n[Server] Received ${signal}. Shutting down gracefully...`);

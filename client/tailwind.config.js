@@ -17,7 +17,7 @@ export default {
        * Custom font family using Inter for a clean, modern medical UI.
        */
       fontFamily: {
-        sans: ['Inter', 'ui-sans-serif', 'system-ui', 'sans-serif'],
+        sans: ['var(--font-sans)', 'Inter', 'ui-sans-serif', 'system-ui', 'sans-serif'],
         inter: ['Inter', 'sans-serif'],
       },
 
@@ -111,19 +111,24 @@ export default {
        * Animation utilities for smooth transitions.
        */
       animation: {
-        'fade-in': 'fadeIn 0.2s ease-out',
-        'slide-in': 'slideIn 0.25s ease-out',
+        'fade-in': 'fadeIn 0.32s cubic-bezier(.2,.75,.25,1) both',
+        'slide-in': 'slideIn 0.28s cubic-bezier(.2,.75,.25,1) both',
+        'soft-pulse': 'softPulse 2.8s ease-in-out infinite',
         'spin-slow': 'spin 2s linear infinite',
       },
 
       keyframes: {
         fadeIn: {
-          '0%': { opacity: '0' },
-          '100%': { opacity: '1' },
+          '0%': { opacity: '0', transform: 'translateY(8px)' },
+          '100%': { opacity: '1', transform: 'translateY(0)' },
         },
         slideIn: {
-          '0%': { opacity: '0', transform: 'translateY(-8px)' },
-          '100%': { opacity: '1', transform: 'translateY(0)' },
+          '0%': { opacity: '0', transform: 'translateY(-10px) scale(.99)' },
+          '100%': { opacity: '1', transform: 'translateY(0) scale(1)' },
+        },
+        softPulse: {
+          '0%, 100%': { opacity: '.78', transform: 'scale(1)' },
+          '50%': { opacity: '1', transform: 'scale(1.04)' },
         },
       },
     },

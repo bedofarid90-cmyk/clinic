@@ -7,6 +7,7 @@ import { create } from 'zustand';
 import { subscribeWithSelector } from 'zustand/middleware';
 import toast from 'react-hot-toast';
 import { API_BASE } from '../api/client';
+import { translateUiText } from '../utils/LanguageContext';
 
 const TOKEN_KEY  = 'clinic_token';
 const USER_KEY   = 'clinic_user';
@@ -14,15 +15,22 @@ const CLINIC_KEY = 'clinic_tenant';
 
 const storage = {
   get: (key) => {
-    try { return JSON.parse(localStorage.getItem(key) ?? 'null'); }
+    try { return JSON.parse(sessionStorage.getItem(key) ?? localStorage.getItem(key) ?? 'null'); }
     catch { return null; }
   },
   set: (key, value) => {
-    try { localStorage.setItem(key, JSON.stringify(value)); }
+    try {
+      const serialized = JSON.stringify(value);
+      sessionStorage.setItem(key, serialized);
+      localStorage.setItem(key, serialized);
+    }
     catch { /* ignore quota */ }
   },
   remove: (key) => {
-    try { localStorage.removeItem(key); }
+    try {
+      sessionStorage.removeItem(key);
+      localStorage.removeItem(key);
+    }
     catch { /* ignore */ }
   },
 };
@@ -53,7 +61,7 @@ export const useAuthStore = create(
         if (!response.ok) {
           const message = data?.message ?? 'Invalid login credentials';
           set({ isLoading: false, error: message });
-          toast.error(message);
+          toast.error(translateUiText(message));
           return { success: false, code: data?.code };
         }
 
@@ -64,57 +72,20 @@ export const useAuthStore = create(
         storage.set(CLINIC_KEY, clinic || null);
 
         set({ user, clinic: clinic || null, token, isAuthenticated: true, isLoading: false, error: null });
-        toast.success(`Welcome, ${user.full_name ?? user.username}`);
+        toast.success(`${translateUiText('Welcome')}, ${user.full_name ?? user.username}`);
         return { success: true, role: user.role };
       } catch (err) {
         const message = 'Unable to reach server. Please check your connection.';
         set({ isLoading: false, error: message });
-        toast.error(message);
+        toast.error(translateUiText(message));
         return { success: false };
       }
     },
 
-    /**
-     * Self-service SaaS clinic registration + auto-login.
-     */
-    registerClinic: async (payload) => {
-      set({ isLoading: true, error: null });
-      try {
-        const response = await fetch(`${API_BASE}/saas/register`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-        });
-
-        const data = await response.json();
-
-        if (!response.ok) {
-          const message = data?.message ?? 'Clinic registration failed';
-          set({ isLoading: false, error: message });
-          toast.error(message);
-          return { success: false };
-        }
-
-        const { token, user, clinic } = data?.data ?? data;
-        storage.set(TOKEN_KEY, token);
-        storage.set(USER_KEY, user);
-        storage.set(CLINIC_KEY, clinic || null);
-
-        set({ user, clinic: clinic || null, token, isAuthenticated: true, isLoading: false, error: null });
-        toast.success(data?.message || 'Clinic workspace created!');
-        return { success: true, role: user.role };
-      } catch {
-        const message = 'Unable to reach server.';
-        set({ isLoading: false, error: message });
-        toast.error(message);
-        return { success: false };
-      }
-    },
-
-    logout: () => {
+    logout: async () => {
       const { token } = get();
       if (token) {
-        fetch(`${API_BASE}/auth/logout`, {
+        await fetch(`${API_BASE}/auth/logout`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${token}` },
         }).catch(() => {});
@@ -134,8 +105,27 @@ export const useAuthStore = create(
       const clinic = storage.get(CLINIC_KEY);
 
       if (token && user) {
+        // Copy the restored identity into this tab's session store so another
+        // clinic login in a separate tab cannot swap this tab's API token.
+        storage.set(TOKEN_KEY, token);
+        storage.set(USER_KEY, user);
+        storage.set(CLINIC_KEY, clinic || null);
         set({ token, user, clinic, isAuthenticated: true });
       }
+    },
+
+    refreshSession: async () => {
+      const token = get().token || storage.get(TOKEN_KEY);
+      if (!token) return;
+      try {
+        const response = await fetch(`${API_BASE}/auth/me`, { headers: { Authorization: `Bearer ${token}` } });
+        if (!response.ok) return;
+        const { user, clinic } = (await response.json())?.data || {};
+        if (!user) return;
+        storage.set(USER_KEY, user);
+        storage.set(CLINIC_KEY, clinic || null);
+        set({ user, clinic: clinic || null, token, isAuthenticated: true });
+      } catch { /* Keep the cached session when the clinic server is temporarily unreachable. */ }
     },
 
     setClinic: (clinic) => {

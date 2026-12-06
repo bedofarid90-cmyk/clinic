@@ -11,19 +11,19 @@ const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
 const { v4: uuidv4 } = require('uuid');
-const { param } = require('express-validator');
+const { param, validationResult } = require('express-validator');
 const { getDb } = require('../database/db');
 const {
   authenticateToken,
   requireRole,
   requireTenant,
+  requireClinicFeature,
   requireActiveSubscription,
-  checkPlanLimit,
   auditLog,
 } = require('../middleware/auth');
 
 const router = express.Router();
-router.use(authenticateToken, requireTenant);
+router.use(authenticateToken, requireTenant, requireClinicFeature('uploads'));
 
 const UPLOAD_ROOT = process.env.UPLOAD_PATH
   ? path.resolve(process.env.UPLOAD_PATH)
@@ -48,11 +48,16 @@ const storage = multer.diskStorage({
 });
 
 const fileFilter = (req, file, cb) => {
-  const allowed = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/tiff', 'image/bmp', 'application/pdf'];
+  // Some scanners and multipart clients send a generic MIME type. Accept it
+  // provisionally, then require the on-disk signature check below to identify
+  // a supported image or PDF before the attachment is saved in the database.
+  const allowed = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/tiff', 'image/bmp', 'application/pdf', 'application/octet-stream'];
   if (allowed.includes(file.mimetype)) {
     cb(null, true);
   } else {
-    cb(new Error('Invalid file type. Only JPEG, PNG, WEBP, TIFF, BMP, and PDF files are accepted.'), false);
+    const error = new Error('Invalid file type. Only JPEG, PNG, WEBP, TIFF, BMP, and PDF files are accepted.');
+    error.statusCode = 415;
+    cb(error, false);
   }
 };
 
@@ -70,7 +75,6 @@ router.post(
   '/ultrasound',
   requireRole('main_doctor', 'assistant_doctor'),
   requireActiveSubscription,
-  checkPlanLimit('storage'),
   upload.single('file'),
   (req, res, next) => {
     try {
@@ -80,6 +84,32 @@ router.post(
 
       const db = getDb();
       const { visit_id, consultation_id, patient_id, notes } = req.body;
+
+      const numericIds = { patient_id, visit_id, consultation_id };
+      for (const [name, value] of Object.entries(numericIds)) {
+        if (value !== undefined && value !== '' && (!/^\d+$/.test(String(value)) || Number(value) < 1)) {
+          fs.unlinkSync(req.file.path);
+          return res.status(400).json({ success: false, message: `${name} must be a positive integer.` });
+        }
+      }
+
+      const signatures = fs.readFileSync(req.file.path).subarray(0, 12);
+      const signaturesByType = [
+        { mime: 'image/jpeg', ok: signatures[0] === 0xff && signatures[1] === 0xd8 && signatures[2] === 0xff },
+        { mime: 'image/png', ok: signatures.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])) },
+        { mime: 'image/webp', ok: signatures.toString('ascii', 0, 4) === 'RIFF' && signatures.toString('ascii', 8, 12) === 'WEBP' },
+        { mime: 'application/pdf', ok: signatures.toString('ascii', 0, 5) === '%PDF-' },
+        { mime: 'image/bmp', ok: signatures.toString('ascii', 0, 2) === 'BM' },
+        { mime: 'image/tiff', ok: signatures.subarray(0, 4).equals(Buffer.from([0x49, 0x49, 0x2a, 0x00])) || signatures.subarray(0, 4).equals(Buffer.from([0x4d, 0x4d, 0x00, 0x2a])) },
+      ];
+      const detected = signaturesByType.find(item => item.ok)?.mime;
+      if (!detected || (req.file.mimetype !== detected && req.file.mimetype !== 'application/octet-stream' && !(req.file.mimetype === 'image/jpg' && detected === 'image/jpeg'))) {
+        fs.unlinkSync(req.file.path);
+        return res.status(415).json({ success: false, message: 'File content does not match an accepted image or PDF type.' });
+      }
+      const verifiedMimeType = detected;
+
+      const limitBytes = Math.max(0, Number(req.user.max_storage_mb || 0)) * 1024 * 1024;
 
       if (!patient_id) {
         fs.unlinkSync(req.file.path);
@@ -92,24 +122,40 @@ router.post(
         return res.status(404).json({ success: false, message: 'Patient not found in this clinic.' });
       }
 
+      if (visit_id) {
+        const visit = db.prepare('SELECT id, patient_id FROM visits WHERE id = ? AND clinic_id = ?').get(visit_id, req.clinicId);
+        if (!visit || String(visit.patient_id) !== String(patient_id)) {
+          fs.unlinkSync(req.file.path);
+          return res.status(422).json({ success: false, message: 'Visit must belong to the selected patient and clinic.' });
+        }
+      }
+      if (consultation_id) {
+        const consultation = db.prepare('SELECT id, patient_id, visit_id FROM consultations WHERE id = ? AND clinic_id = ?').get(consultation_id, req.clinicId);
+        if (!consultation || String(consultation.patient_id) !== String(patient_id) || (visit_id && String(consultation.visit_id) !== String(visit_id))) {
+          fs.unlinkSync(req.file.path);
+          return res.status(422).json({ success: false, message: 'Consultation must belong to the selected patient and visit.' });
+        }
+      }
+
       const relativeStoredPath = path.join(`clinic_${req.clinicId}`, req.file.filename);
 
-      const result = db.prepare(`
+      const insertAttachment = db.prepare(`
         INSERT INTO ultrasound_attachments
           (clinic_id, visit_id, consultation_id, patient_id, file_path, original_filename, file_size, mime_type, notes, uploaded_by)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        req.clinicId,
-        visit_id || null,
-        consultation_id || null,
-        patient_id,
-        relativeStoredPath,
-        req.file.originalname,
-        req.file.size,
-        req.file.mimetype,
-        notes || null,
-        req.user.id,
-      );
+      `);
+      const result = db.transaction(() => {
+        const usedBytes = db.prepare('SELECT COALESCE(SUM(file_size),0) AS total FROM ultrasound_attachments WHERE clinic_id = ?').get(req.clinicId).total;
+        if (limitBytes > 0 && usedBytes + req.file.size > limitBytes) {
+          const error = new Error('Upload exceeds the remaining clinic storage quota.');
+          error.statusCode = 402;
+          throw error;
+        }
+        return insertAttachment.run(
+          req.clinicId, visit_id || null, consultation_id || null, patient_id,
+          relativeStoredPath, req.file.originalname, req.file.size, verifiedMimeType, notes || null, req.user.id,
+        );
+      }).immediate();
 
       const attachment = db.prepare('SELECT * FROM ultrasound_attachments WHERE id = ?').get(result.lastInsertRowid);
       auditLog({
@@ -129,7 +175,10 @@ router.post(
           url: `/api/v1/uploads/${result.lastInsertRowid}`,
         },
       });
-    } catch (err) { next(err); }
+    } catch (err) {
+      if (req.file?.path && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+      next(err);
+    }
   }
 );
 
@@ -143,6 +192,8 @@ router.get(
   [param('id').isInt().toInt()],
   (req, res, next) => {
     try {
+      const errors = validationResult(req);
+      if (!errors.isEmpty()) return res.status(400).json({ success: false, errors: errors.array() });
       const db = getDb();
       const attachment = db.prepare('SELECT * FROM ultrasound_attachments WHERE id = ? AND clinic_id = ?').get(req.params.id, req.clinicId);
       if (!attachment) return res.status(404).json({ success: false, message: 'File not found.' });
@@ -159,6 +210,7 @@ router.get(
       if (attachment.mime_type) {
         res.setHeader('Content-Type', attachment.mime_type);
       }
+      res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(attachment.original_filename)}"`);
       res.sendFile(filePath);
     } catch (err) { next(err); }
@@ -176,6 +228,8 @@ router.delete(
   [param('id').isInt().toInt()],
   (req, res, next) => {
     try {
+      const errors = validationResult(req);
+      if (!errors.isEmpty()) return res.status(400).json({ success: false, errors: errors.array() });
       const db = getDb();
       const attachment = db.prepare('SELECT * FROM ultrasound_attachments WHERE id = ? AND clinic_id = ?').get(req.params.id, req.clinicId);
       if (!attachment) return res.status(404).json({ success: false, message: 'File not found.' });

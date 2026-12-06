@@ -68,7 +68,7 @@ function resolveMessage(err, status) {
   if (err.name === 'ValidationError')     return err.message;
 
   // Multer
-  if (err.code === 'LIMIT_FILE_SIZE')         return 'Uploaded file exceeds the 20 MB size limit.';
+  if (err.code === 'LIMIT_FILE_SIZE')         return 'Uploaded file exceeds the permitted size limit.';
   if (err.code === 'LIMIT_UNEXPECTED_FILE')   return 'Unexpected file field in upload request.';
 
   // SQLite unique constraint – expose safe message

@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { cn } from '../../utils/cn';
 import { useAuthStore } from '../../store/authStore';
+import { useLanguage } from '../../utils/LanguageContext';
 
 const NAV_CONFIG = {
   super_admin: [
@@ -19,23 +20,23 @@ const NAV_CONFIG = {
   ],
   receptionist: [
     { path: '/reception/dashboard',    label: 'Dashboard',     icon: LayoutDashboard },
-    { path: '/reception/patients',     label: 'Patients',      icon: Users },
-    { path: '/reception/appointments', label: 'Appointments',  icon: Calendar },
-    { path: '/reception/queue',        label: "Today's Queue", icon: ClipboardList },
-    { path: '/reception/financial',    label: 'Financial',     icon: DollarSign },
+    { path: '/reception/patients',     label: 'Patients',      icon: Users, feature: 'patients' },
+    { path: '/reception/appointments', label: 'Appointments',  icon: Calendar, feature: 'appointments' },
+    { path: '/reception/queue',        label: "Today's Queue", icon: ClipboardList, feature: 'appointments' },
+    { path: '/reception/financial',    label: 'Financial',     icon: DollarSign, feature: 'financial' },
   ],
   assistant_doctor: [
-    { path: '/assistant/queue',    label: 'Triage Queue', icon: ClipboardList },
-    { path: '/assistant/patients', label: 'Patients',     icon: Users },
+    { path: '/assistant/queue',    label: 'Today & Waiting List', icon: ClipboardList },
+    { path: '/assistant/patients', label: 'Patients',     icon: Users, feature: 'patients' },
   ],
   main_doctor: [
-    { path: '/doctor/queue',     label: 'My Queue',        icon: ClipboardList },
-    { path: '/doctor/patients',  label: 'Patient Records', icon: Users },
-    { path: '/doctor/drugs',     label: 'Drug Database',   icon: Pill },
-    { path: '/doctor/templates', label: 'Templates',       icon: FileText },
-    { path: '/doctor/reports',   label: 'Reports',         icon: Activity },
-    { path: '/doctor/settings',  label: 'Clinic & Team',   icon: Settings },
-    { path: '/doctor/billing',   label: 'Billing & Plan',  icon: CreditCard },
+    { path: '/doctor/queue',     label: 'Today & Waiting List', icon: ClipboardList },
+    { path: '/doctor/patients',  label: 'Patient Records', icon: Users, feature: 'patients' },
+    { path: '/doctor/drugs',     label: 'Drug Database',   icon: Pill, feature: 'drugs' },
+    { path: '/doctor/templates', label: 'Templates',       icon: FileText, feature: 'templates' },
+    { path: '/doctor/reports',   label: 'Reports',         icon: Activity, feature: 'financial' },
+    { path: '/doctor/settings',  label: 'Clinic Settings', icon: Settings, ownerOnly: true },
+    { path: '/doctor/billing',   label: 'Billing & Plan',  icon: CreditCard, feature: 'billing', ownerOnly: true },
   ],
 };
 
@@ -49,9 +50,13 @@ const ROLE_LABELS = {
 export function Sidebar({ isDark, onToggleDark }) {
   const [collapsed, setCollapsed] = useState(false);
   const { user, clinic, logout } = useAuthStore();
+  const { t } = useLanguage();
   const navigate = useNavigate();
 
-  const navItems = NAV_CONFIG[user?.role] || [];
+  const enabledFeatures = clinic?.enabled_features || [];
+  const navItems = (NAV_CONFIG[user?.role] || []).filter(item =>
+    (!item.feature || enabledFeatures.includes(item.feature)) && (!item.ownerOnly || user?.is_owner),
+  );
 
   const handleLogout = () => {
     logout();
@@ -73,10 +78,10 @@ export function Sidebar({ isDark, onToggleDark }) {
         {!collapsed && (
           <div className="truncate">
             <p className="text-sm font-bold text-white leading-tight truncate">
-              {user?.role === 'super_admin' ? 'SaaS Platform' : (clinic?.name || 'Ob/Gyn Clinic')}
+              {user?.role === 'super_admin' ? t('SaaS Platform') : (clinic?.name || t('Ob/Gyn Clinic'))}
             </p>
             <p className="text-xs text-slate-400 leading-tight truncate">
-              {ROLE_LABELS[user?.role]}
+              {t(ROLE_LABELS[user?.role])}
               {clinic?.slug ? ` · ${clinic.slug}` : ''}
             </p>
           </div>
@@ -92,10 +97,10 @@ export function Sidebar({ isDark, onToggleDark }) {
               key={item.path}
               to={item.path}
               end={item.path === '/admin'}
-              title={collapsed ? item.label : undefined}
+              title={collapsed ? t(item.label) : undefined}
               className={({ isActive }) =>
                 cn(
-                  'flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors duration-150',
+                  'nav-item flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium',
                   isActive
                     ? 'bg-primary-600 text-white'
                     : 'text-slate-400 hover:bg-slate-800 hover:text-slate-100',
@@ -104,7 +109,7 @@ export function Sidebar({ isDark, onToggleDark }) {
               }
             >
               <Icon size={18} className="shrink-0" />
-              {!collapsed && <span className="truncate">{item.label}</span>}
+              {!collapsed && <span className="truncate">{t(item.label)}</span>}
             </NavLink>
           );
         })}
@@ -114,32 +119,31 @@ export function Sidebar({ isDark, onToggleDark }) {
       <div className="border-t border-slate-700 px-2 py-3 space-y-1">
         <button
           onClick={onToggleDark}
-          title={isDark ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
+          title={t(isDark ? 'Switch to Light Mode' : 'Switch to Dark Mode')}
           className={cn(
             'flex items-center gap-3 w-full px-3 py-2.5 rounded-lg text-sm text-slate-400 hover:bg-slate-800 hover:text-slate-100 transition-colors',
             collapsed && 'justify-center px-0',
           )}
         >
           {isDark ? <Sun size={18} className="shrink-0" /> : <Moon size={18} className="shrink-0" />}
-          {!collapsed && <span>{isDark ? 'Light Mode' : 'Dark Mode'}</span>}
+          {!collapsed && <span>{t(isDark ? 'Switch to Light Mode' : 'Switch to Dark Mode')}</span>}
         </button>
 
         <button
           onClick={handleLogout}
-          title="Logout"
+          title={t('Logout')}
           className={cn(
             'flex items-center gap-3 w-full px-3 py-2.5 rounded-lg text-sm text-slate-400 hover:bg-red-900/40 hover:text-red-300 transition-colors',
             collapsed && 'justify-center px-0',
           )}
         >
           <LogOut size={18} className="shrink-0" />
-          {!collapsed && <span>Logout</span>}
+          {!collapsed && <span>{t('Logout')}</span>}
         </button>
 
         {!collapsed && (
           <div className="px-3 pt-2 pb-1 border-t border-slate-700 mt-1">
             <p className="text-xs font-medium text-slate-200 truncate">{user?.full_name}</p>
-            <p className="text-xs text-slate-500 truncate">@{user?.username}</p>
           </div>
         )}
       </div>
@@ -147,7 +151,7 @@ export function Sidebar({ isDark, onToggleDark }) {
       <button
         onClick={() => setCollapsed(!collapsed)}
         className="absolute -right-3 top-1/2 -translate-y-1/2 w-6 h-6 bg-slate-700 hover:bg-slate-600 rounded-full flex items-center justify-center text-slate-400 hover:text-white transition-colors shadow z-10"
-        title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+        title={t(collapsed ? 'Expand sidebar' : 'Collapse sidebar')}
       >
         {collapsed ? <ChevronRight size={12} /> : <ChevronLeft size={12} />}
       </button>

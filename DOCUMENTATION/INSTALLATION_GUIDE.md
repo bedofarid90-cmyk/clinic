@@ -167,8 +167,8 @@ PORT=3001
 # You can generate one at: https://www.uuidgenerator.net/
 JWT_SECRET=CHANGE_ME_TO_A_LONG_RANDOM_SECRET_STRING_AT_LEAST_32_CHARS
 
-# JWT Expiry (in hours)
-JWT_EXPIRY_HOURS=8
+# JWT expiry (jsonwebtoken duration, for example 8h or 24h)
+JWT_EXPIRY=24h
 
 # Database file path
 DB_PATH=C:/clinic-system/server/data/clinic.db
@@ -179,11 +179,11 @@ UPLOAD_PATH=C:/clinic-system/server/uploads
 # Backup storage path
 BACKUP_PATH=C:/clinic-system/server/backups
 
-# Maximum file upload size in MB
-MAX_UPLOAD_MB=10
+# Exact browser origins allowed to call the API (comma-separated)
+CORS_ORIGINS=http://192.168.1.11:3000,http://192.168.1.12:3000
 
-# Backup retention in days
-BACKUP_RETENTION_DAYS=30
+# Clinic timezone used for daily queues and financial reports
+CLINIC_TIMEZONE=Africa/Cairo
 
 # Clinic name (appears in printouts)
 CLINIC_NAME=Dr. [Name] Ob/Gyn Clinic
@@ -248,7 +248,7 @@ Expected output:
 [2026-10-08 10:00:00] INFO: Database connected: C:/clinic-system/server/data/clinic.db
 [2026-10-08 10:00:00] INFO: WAL mode enabled
 [2026-10-08 10:00:00] INFO: Server listening on port 3001
-[2026-10-08 10:00:00] INFO: Backup scheduler initialized (daily at 02:00)
+[2026-10-08 10:00:00] INFO: Backup scheduler initialized (daily at midnight)
 [2026-10-08 10:00:00] INFO: Server ready. Waiting for connections...
 ```
 
@@ -256,7 +256,7 @@ Test the API is responding:
 
 ```powershell
 # In a new PowerShell window
-Invoke-WebRequest -Uri "http://localhost:3001/api/health" -Method GET
+Invoke-WebRequest -Uri "http://localhost:3001/health" -Method GET
 # Expected: StatusCode 200, Content: {"status":"ok","version":"1.0.0"}
 ```
 
@@ -314,7 +314,7 @@ Get-Service -Name ClinicAPI
 # Status: Running
 
 # Test API
-Invoke-WebRequest -Uri "http://localhost:3001/api/health"
+Invoke-WebRequest -Uri "http://localhost:3001/health"
 # StatusCode: 200
 ```
 
@@ -537,7 +537,7 @@ Test-NetConnection -ComputerName 192.168.1.10 -Port 3001
 # Should show: TcpTestSucceeded : True
 
 # Full API health check
-Invoke-WebRequest -Uri "http://192.168.1.10:3001/api/health"
+Invoke-WebRequest -Uri "http://192.168.1.10:3001/health"
 # Should show: StatusCode : 200
 ```
 
@@ -648,13 +648,12 @@ If all three steps work, the system is correctly installed.
 
 ### 6.1 Automated Daily Backup
 
-The backup is configured automatically — it runs every day at **02:00 AM** as part of the API server process. No additional configuration is required.
+The backup runs daily at **midnight** in `CLINIC_TIMEZONE` (default `Africa/Cairo`) as part of the API server process. SQLite's online backup API captures committed WAL data consistently. Each ZIP contains `clinic.db` and the `uploads/` directory. The 30 newest ZIP archives are retained.
 
 **Verify backup path in `.env`:**
 
 ```ini
 BACKUP_PATH=C:/clinic-system/server/backups
-BACKUP_RETENTION_DAYS=30
 ```
 
 **Check backup logs:**
@@ -671,17 +670,13 @@ To create an immediate backup at any time:
 
 ```powershell
 cd C:\clinic-system\server
-node src/scripts/backup.js --manual
+node src/utils/backup.js
 ```
 
 Output:
 ```
-[INFO] Starting manual backup...
-[INFO] Creating database snapshot...
-[INFO] Archiving uploads...
-[INFO] Creating backup archive: backup_MANUAL_2026-10-08T14-30-00.zip
-[INFO] Backup complete. Size: 245 MB
-[INFO] Location: C:\clinic-system\server\backups\backup_MANUAL_2026-10-08T14-30-00.zip
+[Backup] Completed: clinic_backup_YYYY-MM-DD_HH-mm-ss-SSS.zip
+[Backup] Manual backup complete.
 ```
 
 ### 6.3 Restore Procedure
@@ -691,17 +686,17 @@ Output:
 nssm stop ClinicAPI
 
 # 2. Choose a backup file
-$BackupFile = "C:\clinic-system\server\backups\backup_2026-10-08.zip"
+$BackupFile = "C:\clinic-system\server\backups\clinic_backup_YYYY-MM-DD_HH-mm-ss-SSS.zip"
 $RestoreTemp = "C:\clinic-system\restore_temp"
 
 # 3. Extract backup
 Expand-Archive -Path $BackupFile -DestinationPath $RestoreTemp -Force
 
 # 4. Restore database (this REPLACES current data)
-Copy-Item "$RestoreTemp\clinic_snapshot_*.db" -Destination "C:\clinic-system\server\data\clinic.db" -Force
+Copy-Item "$RestoreTemp\clinic.db" -Destination "C:\clinic-system\server\data\clinic.db" -Force
 
 # 5. Restore uploads
-Expand-Archive -Path "$RestoreTemp\uploads_*.zip" -DestinationPath "C:\clinic-system\server\uploads" -Force
+Copy-Item "$RestoreTemp\uploads\*" -Destination "C:\clinic-system\server\uploads" -Recurse -Force
 
 # 6. Clean up
 Remove-Item $RestoreTemp -Recurse -Force
@@ -710,7 +705,7 @@ Remove-Item $RestoreTemp -Recurse -Force
 nssm start ClinicAPI
 
 # 8. Verify
-Invoke-WebRequest -Uri "http://localhost:3001/api/health"
+Invoke-WebRequest -Uri "http://localhost:3001/health"
 ```
 
 > **WARNING:** Restoring from backup replaces ALL current data with the backup's data. Any records created after the backup date will be lost. Always create a manual backup before restoring.
@@ -777,7 +772,7 @@ ping 192.168.1.10
 Test-NetConnection -ComputerName 192.168.1.10 -Port 3001
 
 # 3. Curl the health endpoint
-curl http://192.168.1.10:3001/api/health
+curl http://192.168.1.10:3001/health
 ```
 
 **Common causes:**
@@ -839,7 +834,7 @@ Test-Path "C:\clinic-system\server\uploads\ultrasound"
 New-Item -ItemType Directory -Force -Path "C:\clinic-system\server\uploads\ultrasound"
 
 # Check file size limit in .env
-# MAX_UPLOAD_MB=10
+# Upload size limit is 20 MB (enforced by the API)
 ```
 
 ### 7.6 Backup Not Running
@@ -849,7 +844,7 @@ New-Item -ItemType Directory -Force -Path "C:\clinic-system\server\uploads\ultra
 ```powershell
 # Run manual backup to test
 cd C:\clinic-system\server
-node src/scripts/backup.js --manual
+node src/utils/backup.js
 
 # Check log for errors
 Get-Content "C:\clinic-system\server\logs\service-out.log" | Select-String "backup"
@@ -919,7 +914,7 @@ node src/database/migrate.js
 nssm start ClinicAPI
 
 # Verify
-Invoke-WebRequest -Uri "http://localhost:3001/api/health"
+Invoke-WebRequest -Uri "http://localhost:3001/health"
 ```
 
 **C. Update client (on each workstation):**

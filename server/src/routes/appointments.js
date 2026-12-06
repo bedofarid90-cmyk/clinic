@@ -11,23 +11,62 @@ const { body, param, query, validationResult } = require('express-validator');
 const { getDb } = require('../database/db');
 const {
   authenticateToken,
+  requireRole,
   requireTenant,
+  requireClinicFeature,
   requireActiveSubscription,
   auditLog,
 } = require('../middleware/auth');
-const dayjs = require('dayjs');
+const { clinicDate } = require('../utils/clinicTime');
 
 const router = express.Router();
-router.use(authenticateToken, requireTenant);
+router.use(authenticateToken, requireTenant, requireClinicFeature('appointments'));
+
+const APPOINTMENT_PAYMENT_JOIN = `
+  LEFT JOIN (
+    SELECT payment.clinic_id, payment.appointment_id,
+      SUM(payment.amount - COALESCE(refund.refunded_amount, 0)) AS paid_amount
+    FROM financial_records payment
+    LEFT JOIN (
+      SELECT clinic_id, refund_of_id, SUM(refund_amount) AS refunded_amount
+      FROM financial_records WHERE is_refund = 1
+      GROUP BY clinic_id, refund_of_id
+    ) refund ON refund.clinic_id = payment.clinic_id AND refund.refund_of_id = payment.id
+    WHERE payment.is_refund = 0 AND payment.appointment_id IS NOT NULL
+    GROUP BY payment.clinic_id, payment.appointment_id
+  ) appointment_payment ON appointment_payment.clinic_id = a.clinic_id AND appointment_payment.appointment_id = a.id
+`;
+
+const APPOINTMENT_PAYMENT_FIELDS = `
+  COALESCE(appointment_payment.paid_amount, 0) AS paid_amount,
+  MAX(COALESCE(a.service_fee, 0) - COALESCE(appointment_payment.paid_amount, 0), 0) AS remaining_balance,
+  CASE
+    WHEN COALESCE(a.service_fee, 0) <= 0 THEN 'not_required'
+    WHEN COALESCE(appointment_payment.paid_amount, 0) >= a.service_fee THEN 'paid'
+    WHEN COALESCE(appointment_payment.paid_amount, 0) > 0 THEN 'partial'
+    ELSE 'unpaid'
+  END AS payment_status
+`;
 
 const VALID_TRANSITIONS = {
   booked:           ['checked_in', 'cancelled'],
   checked_in:       ['in_triage', 'cancelled'],
-  in_triage:        ['ready_for_doctor'],
-  ready_for_doctor: ['in_consultation'],
+  in_triage:        ['ready_for_doctor', 'cancelled'],
+  ready_for_doctor: ['in_consultation', 'cancelled'],
   in_consultation:  ['completed'],
   completed:        [],
   cancelled:        [],
+};
+const TRANSITION_ROLES = {
+  'booked:checked_in': ['receptionist', 'main_doctor'],
+  'booked:cancelled': ['receptionist', 'main_doctor'],
+  'checked_in:in_triage': ['assistant_doctor', 'main_doctor'],
+  'in_triage:ready_for_doctor': ['assistant_doctor', 'main_doctor'],
+  'ready_for_doctor:in_consultation': ['main_doctor'],
+  'in_consultation:completed': ['main_doctor'],
+  'checked_in:cancelled': ['receptionist', 'main_doctor'],
+  'in_triage:cancelled': ['receptionist', 'main_doctor'],
+  'ready_for_doctor:cancelled': ['receptionist', 'main_doctor'],
 };
 
 /**
@@ -44,10 +83,12 @@ router.get('/', [
 
     let sql = `
       SELECT a.*, p.full_name as patient_name, p.phone as patient_phone, p.patient_code,
+             ${APPOINTMENT_PAYMENT_FIELDS},
              u.full_name as booked_by_name
       FROM appointments a
-      JOIN patients p ON a.patient_id = p.id
-      LEFT JOIN users u ON a.booked_by = u.id
+      JOIN patients p ON a.patient_id = p.id AND p.clinic_id = a.clinic_id
+      LEFT JOIN users u ON a.booked_by = u.id AND u.clinic_id = a.clinic_id
+      ${APPOINTMENT_PAYMENT_JOIN}
       WHERE a.clinic_id = ?
     `;
     const params = [req.clinicId];
@@ -56,7 +97,7 @@ router.get('/', [
     if (status) { sql += ' AND a.status = ?'; params.push(status); }
     if (patient_id) { sql += ' AND a.patient_id = ?'; params.push(patient_id); }
 
-    sql += ' ORDER BY a.appointment_date ASC, a.appointment_time ASC';
+    sql += ' ORDER BY a.appointment_date ASC, CASE WHEN a.appointment_time IS NULL THEN 1 ELSE 0 END, a.appointment_time ASC, a.created_at ASC, a.id ASC';
 
     res.json({ success: true, data: db.prepare(sql).all(...params) });
   } catch (err) { next(err); }
@@ -68,25 +109,19 @@ router.get('/', [
 router.get('/today', (req, res, next) => {
   try {
     const db = getDb();
-    const today = dayjs().format('YYYY-MM-DD');
+    const today = clinicDate(getDb(), req.clinicId);
 
     const appointments = db.prepare(`
       SELECT a.*, p.full_name as patient_name, p.phone as patient_phone, p.patient_code, p.age,
+             ${APPOINTMENT_PAYMENT_FIELDS},
              p.date_of_birth, u.full_name as booked_by_name
       FROM appointments a
-      JOIN patients p ON a.patient_id = p.id
-      LEFT JOIN users u ON a.booked_by = u.id
+      JOIN patients p ON a.patient_id = p.id AND p.clinic_id = a.clinic_id
+      LEFT JOIN users u ON a.booked_by = u.id AND u.clinic_id = a.clinic_id
+      ${APPOINTMENT_PAYMENT_JOIN}
       WHERE a.clinic_id = ? AND a.appointment_date = ? AND a.status != 'cancelled'
-      ORDER BY
-        CASE a.status
-          WHEN 'in_consultation' THEN 1
-          WHEN 'ready_for_doctor' THEN 2
-          WHEN 'in_triage' THEN 3
-          WHEN 'checked_in' THEN 4
-          WHEN 'booked' THEN 5
-          WHEN 'completed' THEN 6
-        END,
-        a.appointment_time ASC
+      ORDER BY CASE WHEN a.appointment_time IS NULL THEN 1 ELSE 0 END,
+        a.appointment_time ASC, a.created_at ASC, a.id ASC
     `).all(req.clinicId, today);
 
     res.json({ success: true, data: appointments });
@@ -99,27 +134,22 @@ router.get('/today', (req, res, next) => {
 router.get('/queue', (req, res, next) => {
   try {
     const db = getDb();
-    const today = dayjs().format('YYYY-MM-DD');
+    const today = clinicDate(getDb(), req.clinicId);
 
     // Note: intentionally omit sensitive clinical/medical fields so reception can view queue safely
     const queue = db.prepare(`
       SELECT
         a.id as appointment_id, a.status, a.visit_type, a.appointment_time, a.service_fee,
+        ${APPOINTMENT_PAYMENT_FIELDS},
         p.id as patient_id, p.full_name, p.patient_code, p.age, p.phone,
         v.id as visit_id, v.triage_completed_at, v.checked_in_at
       FROM appointments a
-      JOIN patients p ON a.patient_id = p.id
-      LEFT JOIN visits v ON v.appointment_id = a.id
+      JOIN patients p ON a.patient_id = p.id AND p.clinic_id = a.clinic_id
+      LEFT JOIN visits v ON v.appointment_id = a.id AND v.clinic_id = a.clinic_id
+      ${APPOINTMENT_PAYMENT_JOIN}
       WHERE a.clinic_id = ? AND a.appointment_date = ? AND a.status NOT IN ('cancelled', 'booked')
-      ORDER BY
-        CASE a.status
-          WHEN 'in_consultation' THEN 1
-          WHEN 'ready_for_doctor' THEN 2
-          WHEN 'in_triage' THEN 3
-          WHEN 'checked_in' THEN 4
-          WHEN 'completed' THEN 5
-        END,
-        v.checked_in_at ASC
+      ORDER BY CASE WHEN a.appointment_time IS NULL THEN 1 ELSE 0 END,
+        a.appointment_time ASC, a.created_at ASC, a.id ASC
     `).all(req.clinicId, today);
 
     res.json({ success: true, data: queue });
@@ -129,11 +159,12 @@ router.get('/queue', (req, res, next) => {
 /**
  * @route POST /api/v1/appointments
  */
-router.post('/', requireActiveSubscription, [
+router.post('/', requireRole('receptionist', 'main_doctor'), requireActiveSubscription, [
   body('patient_id').isInt().toInt().withMessage('Patient ID required'),
   body('visit_type').isIn(['new_consultation', 'follow_up', 'pregnancy_check', 'ultrasound_only']),
   body('appointment_date').isISO8601().withMessage('Valid date required'),
-  body('appointment_time').optional({ values: 'falsy' }).matches(/^\d{2}:\d{2}$/),
+      body('appointment_time').optional({ values: 'falsy' }).matches(/^(?:[01]\d|2[0-3]):[0-5]\d$/)
+        .withMessage('Enter a valid appointment time, or leave it blank to book without a time.'),
   body('service_fee').optional({ values: 'falsy' }).isFloat({ min: 0 }).toFloat(),
 ], (req, res, next) => {
   try {
@@ -153,9 +184,9 @@ router.post('/', requireActiveSubscription, [
 
     const appointment = db.prepare(`
       SELECT a.*, p.full_name as patient_name, p.patient_code
-      FROM appointments a JOIN patients p ON a.patient_id = p.id
-      WHERE a.id = ?
-    `).get(result.lastInsertRowid);
+      FROM appointments a JOIN patients p ON a.patient_id = p.id AND p.clinic_id = a.clinic_id
+      WHERE a.id = ? AND a.clinic_id = ?
+    `).get(result.lastInsertRowid, req.clinicId);
 
     auditLog({
       clinicId: req.clinicId,
@@ -196,7 +227,12 @@ router.put('/:id/status', requireActiveSubscription, [
       });
     }
 
-    const today = dayjs().format('YYYY-MM-DD');
+    const allowedRoles = TRANSITION_ROLES[`${appointment.status}:${newStatus}`] || [];
+    if (!allowedRoles.includes(req.user.role)) {
+      return res.status(403).json({ success: false, message: 'Your role cannot perform this appointment status transition.' });
+    }
+
+    const today = clinicDate(db, req.clinicId);
 
     db.transaction(() => {
       db.prepare('UPDATE appointments SET status = ? WHERE id = ? AND clinic_id = ?').run(newStatus, apptId, req.clinicId);
@@ -209,17 +245,19 @@ router.put('/:id/status', requireActiveSubscription, [
             VALUES (?, ?, ?, ?, 'checked_in', strftime('%Y-%m-%dT%H:%M:%fZ','now'))
           `).run(req.clinicId, apptId, appointment.patient_id, today);
         } else {
-          db.prepare(`UPDATE visits SET status = 'checked_in', checked_in_at = COALESCE(checked_in_at, strftime('%Y-%m-%dT%H:%M:%fZ','now')) WHERE appointment_id = ?`).run(apptId);
+          db.prepare(`UPDATE visits SET status = 'checked_in', checked_in_at = COALESCE(checked_in_at, strftime('%Y-%m-%dT%H:%M:%fZ','now')) WHERE appointment_id = ? AND clinic_id = ?`).run(apptId, req.clinicId);
         }
-      } else if (newStatus !== 'cancelled') {
+      } else if (newStatus === 'cancelled') {
+        db.prepare("UPDATE visits SET status = 'cancelled' WHERE appointment_id = ? AND clinic_id = ? AND status != 'completed'").run(apptId, req.clinicId);
+      } else {
         db.prepare('UPDATE visits SET status = ? WHERE appointment_id = ? AND clinic_id = ?').run(newStatus, apptId, req.clinicId);
       }
     })();
 
     const updated = db.prepare(`
       SELECT a.*, p.full_name as patient_name, p.patient_code
-      FROM appointments a JOIN patients p ON a.patient_id = p.id WHERE a.id = ?
-    `).get(apptId);
+      FROM appointments a JOIN patients p ON a.patient_id = p.id AND p.clinic_id = a.clinic_id WHERE a.id = ? AND a.clinic_id = ?
+    `).get(apptId, req.clinicId);
 
     auditLog({
       clinicId: req.clinicId,
@@ -237,17 +275,20 @@ router.put('/:id/status', requireActiveSubscription, [
 /**
  * @route DELETE /api/v1/appointments/:id
  */
-router.delete('/:id', requireActiveSubscription, [param('id').isInt().toInt()], (req, res, next) => {
+router.delete('/:id', requireRole('receptionist', 'main_doctor'), requireActiveSubscription, [param('id').isInt().toInt()], (req, res, next) => {
   try {
     const db = getDb();
     const appointment = db.prepare('SELECT * FROM appointments WHERE id = ? AND clinic_id = ?').get(req.params.id, req.clinicId);
     if (!appointment) return res.status(404).json({ success: false, message: 'Appointment not found.' });
 
-    if (['completed', 'in_consultation'].includes(appointment.status)) {
-      return res.status(422).json({ success: false, message: 'Cannot cancel a completed or active consultation.' });
+    if (!['booked', 'checked_in', 'in_triage', 'ready_for_doctor'].includes(appointment.status)) {
+      return res.status(422).json({ success: false, message: 'Appointments can be cancelled only before consultation starts.' });
     }
 
-    db.prepare("UPDATE appointments SET status = 'cancelled' WHERE id = ? AND clinic_id = ?").run(req.params.id, req.clinicId);
+    db.transaction(() => {
+      db.prepare("UPDATE appointments SET status = 'cancelled' WHERE id = ? AND clinic_id = ?").run(req.params.id, req.clinicId);
+      db.prepare("UPDATE visits SET status = 'cancelled' WHERE appointment_id = ? AND clinic_id = ? AND status != 'completed'").run(req.params.id, req.clinicId);
+    })();
     auditLog({
       clinicId: req.clinicId,
       userId: req.user.id,
