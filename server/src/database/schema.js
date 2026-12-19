@@ -14,6 +14,14 @@
  */
 
 const { getDb } = require('./db');
+const { CLINIC_FEATURES } = require('../utils/clinicFeatures');
+
+const DEFAULT_TRIAGE_VISIBLE_FIELDS = [
+  'chief_complaint', 'lab_results', 'vital_signs', 'lmp_date',
+  'gravida', 'para', 'abortions', 'ectopic_pregnancies',
+  'living_children_male', 'living_children_female', 'delivery_interval', 'medical_history', 'attachments',
+];
+const DEFAULT_TRIAGE_SETTINGS_JSON = JSON.stringify({ visible_fields: DEFAULT_TRIAGE_VISIBLE_FIELDS, allowed_user_ids: null, reception_can_perform: false });
 
 // ---------------------------------------------------------------------------
 // DDL Statements (Fresh Install)
@@ -41,6 +49,7 @@ const CREATE_TABLES = [
     max_patients    INTEGER NOT NULL DEFAULT 500,
     max_storage_mb  INTEGER NOT NULL DEFAULT 500,
     features_json   TEXT    NOT NULL DEFAULT '[]',
+    feature_flags_json TEXT NOT NULL DEFAULT '["patients","appointments","triage","consultations","prescriptions","uploads","financial","drugs","templates","team_management","billing","clinic_printing","assistant_lab_customization","structured_obgyn_prescription","daily_summary"]',
     is_active       INTEGER NOT NULL DEFAULT 1,
     created_at      TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
   )`,
@@ -66,7 +75,9 @@ const CREATE_TABLES = [
     clinic_logo_path          TEXT,
     prescription_template_layout_json TEXT,
     report_template_layout_json TEXT,
-    assistant_lab_tests_json TEXT NOT NULL DEFAULT '["HB","TSH","PRL","D-Dimer","HbA1c","RBS","PLT","FBS","Urine Analysis","Ferritin","Blood Group","HIV","HBsAg"]',
+    assistant_lab_tests_json TEXT NOT NULL DEFAULT '["Hb","PLT","WBC","Ferritin","Blood Group","Urine Analysis","HbA1c","RBG","FBS","H1","H2","TSH","PRL","D-Dimer","AMH","FSH","LH","HIV","HBsAg","HCV","Semen"]',
+    triage_settings_json TEXT NOT NULL DEFAULT '{"visible_fields":["chief_complaint","lab_results","vital_signs","lmp_date","gravida","para","abortions","ectopic_pregnancies","living_children_male","living_children_female","delivery_interval","medical_history","attachments"],"allowed_user_ids":null,"reception_can_perform":false}',
+    patient_delete_user_ids_json TEXT NOT NULL DEFAULT '[]',
     prescription_paper_size TEXT NOT NULL DEFAULT 'A5',
     report_paper_size TEXT NOT NULL DEFAULT 'A4',
     prescription_print_mode TEXT NOT NULL DEFAULT 'clinic',
@@ -133,7 +144,7 @@ const CREATE_TABLES = [
     full_name               TEXT    NOT NULL,
     date_of_birth           TEXT,
     age                     INTEGER,
-    phone                   TEXT    NOT NULL,
+    phone                   TEXT    NOT NULL DEFAULT '',
     secondary_phone         TEXT,
     address                 TEXT,
     national_id             TEXT,
@@ -202,12 +213,20 @@ const CREATE_TABLES = [
     last_delivery_date    TEXT,
     last_delivery_interval REAL,
     last_delivery_unit    TEXT CHECK(last_delivery_unit IN ('M','Y',NULL)),
+    last_delivery_type    TEXT CHECK(last_delivery_type IN ('N','CS','VBAC',NULL)),
+    last_delivery_cs_count INTEGER CHECK(last_delivery_cs_count BETWEEN 1 AND 30 OR last_delivery_cs_count IS NULL),
     requested_labs_json   TEXT,
     other_lab_requested   TEXT,
     lab_results_json      TEXT,
+    lab_result_dates_json TEXT,
     other_lab_results     TEXT,
+    hsg_notes             TEXT,
+    lap_notes             TEXT,
     triage_completed_at   TEXT,
-    triage_by             INTEGER REFERENCES users(id)
+    triage_by             INTEGER REFERENCES users(id),
+    triage_lock_user_id   INTEGER,
+    triage_lock_token     TEXT,
+    triage_lock_expires_at TEXT
   )`,
 
   // ------------------------------------------------------------------
@@ -244,6 +263,18 @@ const CREATE_TABLES = [
     doctor_id       INTEGER REFERENCES users(id)
   )`,
 
+  // Reusable clinic-owned prescription sets (independent of patient visits).
+  `CREATE TABLE IF NOT EXISTS prescription_templates (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    clinic_id   INTEGER NOT NULL REFERENCES clinics(id) ON DELETE CASCADE,
+    name        TEXT NOT NULL,
+    items_json  TEXT NOT NULL,
+    created_by  INTEGER REFERENCES users(id),
+    created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    updated_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    UNIQUE (clinic_id, name)
+  )`,
+
   // ------------------------------------------------------------------
   // PRESCRIPTION_ITEMS
   // ------------------------------------------------------------------
@@ -252,12 +283,13 @@ const CREATE_TABLES = [
     prescription_id INTEGER NOT NULL REFERENCES prescriptions(id) ON DELETE CASCADE,
     drug_name       TEXT    NOT NULL,
     generic_name    TEXT,
-    dosage          TEXT,
-    frequency       TEXT,
-    duration        TEXT,
+    dosage          TEXT    NOT NULL DEFAULT '',
+    frequency       TEXT    NOT NULL DEFAULT '',
+    duration        TEXT    NOT NULL DEFAULT '',
     instructions    TEXT,
     sort_order      INTEGER NOT NULL DEFAULT 0,
-    is_custom       INTEGER NOT NULL DEFAULT 0
+    is_custom       INTEGER NOT NULL DEFAULT 0,
+    drug_id         INTEGER REFERENCES drugs(id) ON DELETE SET NULL
   )`,
 
   // ------------------------------------------------------------------
@@ -278,6 +310,7 @@ const CREATE_TABLES = [
     default_frequency TEXT,
     default_duration  TEXT,
     trade_name_ar     TEXT,
+    search_alias_ar   TEXT,
     default_dosage_ar TEXT,
     default_frequency_ar TEXT,
     default_duration_ar TEXT,
@@ -288,10 +321,30 @@ const CREATE_TABLES = [
   // ------------------------------------------------------------------
   // PER-CLINIC DRUG FAVORITES (multi-tenant safe favorites)
   // ------------------------------------------------------------------
+  `CREATE TABLE IF NOT EXISTS global_catalog_imports (
+    source_key      TEXT PRIMARY KEY,
+    imported_count  INTEGER NOT NULL DEFAULT 0,
+    matched_count   INTEGER NOT NULL DEFAULT 0,
+    imported_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+  )`,
+
   `CREATE TABLE IF NOT EXISTS clinic_drug_favorites (
     clinic_id  INTEGER NOT NULL REFERENCES clinics(id) ON DELETE CASCADE,
     drug_id    INTEGER NOT NULL REFERENCES drugs(id) ON DELETE CASCADE,
     created_at TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    PRIMARY KEY (clinic_id, drug_id)
+  )`,
+
+  // Arabic default regimen curated by each clinic for a shared or local drug.
+  `CREATE TABLE IF NOT EXISTS clinic_drug_regimens (
+    clinic_id              INTEGER NOT NULL REFERENCES clinics(id) ON DELETE CASCADE,
+    drug_id                INTEGER NOT NULL REFERENCES drugs(id) ON DELETE CASCADE,
+    default_dosage_ar      TEXT,
+    default_frequency_ar   TEXT,
+    default_duration_ar    TEXT,
+    default_instructions_ar TEXT,
+    updated_by             INTEGER REFERENCES users(id),
+    updated_at             TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
     PRIMARY KEY (clinic_id, drug_id)
   )`,
 
@@ -305,6 +358,8 @@ const CREATE_TABLES = [
     category   TEXT    NOT NULL CHECK(category IN ('ultrasound_report','operative_notes','prescription','general')),
     content    TEXT    NOT NULL,
     is_report_template INTEGER NOT NULL DEFAULT 0,
+    source_template_id INTEGER REFERENCES templates(id) ON DELETE SET NULL,
+    is_hidden  INTEGER NOT NULL DEFAULT 0,
     created_by INTEGER REFERENCES users(id),
     created_at TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
     updated_at TEXT    DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
@@ -403,6 +458,48 @@ function ensureColumn(db, table, column, ddlType) {
 }
 
 /**
+ * SQLite cannot drop NOT NULL from a column with ALTER TABLE. Rebuild the
+ * legacy appointments table transactionally, preserving every column and row.
+ */
+function makeAppointmentTimeNullable(db) {
+  const timeColumn = db.prepare('PRAGMA table_info(appointments)')
+    .all()
+    .find((column) => column.name === 'appointment_time');
+  if (!timeColumn?.notnull) return;
+
+  const table = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'appointments'").get();
+  if (!table?.sql) throw new Error('Cannot migrate appointments: table definition is missing.');
+
+  const createSql = table.sql
+    .replace(/^CREATE TABLE\s+(?:IF NOT EXISTS\s+)?(?:appointments|"appointments"|`appointments`|\[appointments\])\s*\(/i,
+      'CREATE TABLE appointments_optional_time (')
+    .replace(/(\bappointment_time\s+TEXT)\s+NOT\s+NULL\b/i, '$1');
+
+  if (createSql === table.sql || !/CREATE TABLE appointments_optional_time/i.test(createSql)) {
+    throw new Error('Cannot migrate appointments: could not safely update the appointment_time constraint.');
+  }
+
+  const columns = db.prepare('PRAGMA table_info(appointments)').all().map(({ name }) => `"${name.replace(/"/g, '""')}"`);
+  if (!columns.length) throw new Error('Cannot migrate appointments: table has no columns.');
+  const columnList = columns.join(', ');
+  const foreignKeysEnabled = db.pragma('foreign_keys', { simple: true });
+
+  if (foreignKeysEnabled) db.pragma('foreign_keys = OFF');
+  try {
+    db.transaction(() => {
+      db.exec(createSql);
+      db.exec(`INSERT INTO appointments_optional_time (${columnList}) SELECT ${columnList} FROM appointments`);
+      db.exec('DROP TABLE appointments');
+      db.exec('ALTER TABLE appointments_optional_time RENAME TO appointments');
+    })();
+  } finally {
+    if (foreignKeysEnabled) db.pragma('foreign_keys = ON');
+  }
+
+  console.log('[Schema] Migrated appointments to allow bookings without a time.');
+}
+
+/**
  * Upgrades legacy single-tenant tables so existing data is preserved
  * under clinic_id = 1 and all missing columns are added safely.
  * @param {import('better-sqlite3').Database} db
@@ -434,32 +531,38 @@ function upgradeLegacySchema(db) {
   const usersSqlRow = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='users'").get();
   if (usersSqlRow && (!hasColumn(db, 'users', 'clinic_id') || !usersSqlRow.sql.includes('super_admin'))) {
     db.pragma('foreign_keys = OFF');
-    db.transaction(() => {
-      db.prepare(`
-        CREATE TABLE users_new (
-          id            INTEGER PRIMARY KEY AUTOINCREMENT,
-          clinic_id     INTEGER REFERENCES clinics(id) ON DELETE CASCADE,
-          username      TEXT    NOT NULL,
-          email         TEXT,
-          password_hash TEXT    NOT NULL,
-          role          TEXT    NOT NULL CHECK(role IN ('super_admin','receptionist','assistant_doctor','main_doctor')),
-          full_name     TEXT    NOT NULL,
-          is_owner      INTEGER NOT NULL DEFAULT 0,
-          is_active     INTEGER NOT NULL DEFAULT 1,
-          created_at    TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-          UNIQUE(clinic_id, username)
-        )
-      `).run();
-      db.prepare(`
-        INSERT INTO users_new (id, clinic_id, username, email, password_hash, role, full_name, is_owner, is_active, created_at)
-        SELECT id, 1, username, ${hasColumn(db, 'users', 'email') ? 'email' : 'NULL'}, password_hash, role, full_name, ${hasColumn(db, 'users', 'is_owner') ? 'is_owner' : '0'}, is_active, created_at FROM users
-      `).run();
-      db.prepare('DROP TABLE users').run();
-      db.prepare('ALTER TABLE users_new RENAME TO users').run();
-    })();
-    db.pragma('foreign_keys = ON');
+    try {
+      db.transaction(() => {
+        db.prepare(`
+          CREATE TABLE users_new (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            clinic_id     INTEGER REFERENCES clinics(id) ON DELETE CASCADE,
+            username      TEXT    NOT NULL,
+            email         TEXT,
+            password_hash TEXT    NOT NULL,
+            role          TEXT    NOT NULL CHECK(role IN ('super_admin','receptionist','assistant_doctor','main_doctor')),
+            full_name     TEXT    NOT NULL,
+            is_owner      INTEGER NOT NULL DEFAULT 0,
+            is_active     INTEGER NOT NULL DEFAULT 1,
+            created_at    TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+            UNIQUE(clinic_id, username)
+          )
+        `).run();
+        db.prepare(`
+          INSERT INTO users_new (id, clinic_id, username, email, password_hash, role, full_name, is_owner, is_active, created_at)
+          SELECT id, 1, username, ${hasColumn(db, 'users', 'email') ? 'email' : 'NULL'}, password_hash, role, full_name, ${hasColumn(db, 'users', 'is_owner') ? 'is_owner' : '0'}, is_active, created_at FROM users
+        `).run();
+        db.prepare('DROP TABLE users').run();
+        db.prepare('ALTER TABLE users_new RENAME TO users').run();
+      })();
+    } finally {
+      db.pragma('foreign_keys = ON');
+    }
+    const fkIssues = db.pragma('foreign_key_check');
+    if (fkIssues.length > 0) console.warn('[Schema] foreign_key_check after users rebuild:', fkIssues.length);
   }
 
+  ensureColumn(db, 'subscription_plans', 'feature_flags_json', `TEXT NOT NULL DEFAULT '["patients","appointments","triage","consultations","prescriptions","uploads","financial","drugs","templates","team_management","billing","clinic_printing","assistant_lab_customization","structured_obgyn_prescription","daily_summary"]'`);
   ensureColumn(db, 'clinics', 'enabled_features_json', `TEXT NOT NULL DEFAULT '["patients","appointments","triage","consultations","prescriptions","uploads","financial","drugs","templates","team_management","billing"]'`);
   ensureColumn(db, 'clinics', 'report_header', 'TEXT');
   ensureColumn(db, 'clinics', 'report_footer', 'TEXT');
@@ -471,7 +574,9 @@ function upgradeLegacySchema(db) {
   ensureColumn(db, 'clinics', 'prescription_paper_size', "TEXT NOT NULL DEFAULT 'A5'");
   ensureColumn(db, 'clinics', 'report_paper_size', "TEXT NOT NULL DEFAULT 'A4'");
   ensureColumn(db, 'clinics', 'prescription_print_mode', "TEXT NOT NULL DEFAULT 'clinic'");
-  ensureColumn(db, 'clinics', 'assistant_lab_tests_json', `TEXT NOT NULL DEFAULT '["HB","TSH","PRL","D-Dimer","HbA1c","RBS","PLT","FBS","Urine Analysis","Ferritin","Blood Group","HIV","HBsAg"]'`);
+  ensureColumn(db, 'clinics', 'assistant_lab_tests_json', `TEXT NOT NULL DEFAULT '["Hb","PLT","WBC","Ferritin","Blood Group","Urine Analysis","HbA1c","RBG","FBS","H1","H2","TSH","PRL","D-Dimer","AMH","FSH","LH","HIV","HBsAg","HCV","Semen"]'`);
+  ensureColumn(db, 'clinics', 'triage_settings_json', `TEXT NOT NULL DEFAULT '${DEFAULT_TRIAGE_SETTINGS_JSON}'`);
+  ensureColumn(db, 'clinics', 'patient_delete_user_ids_json', `TEXT NOT NULL DEFAULT '[]'`);
   ensureColumn(db, 'users', 'is_owner', 'INTEGER NOT NULL DEFAULT 0');
   db.prepare(`
     UPDATE users SET is_owner = 1
@@ -483,42 +588,47 @@ function upgradeLegacySchema(db) {
   // Upgrade patients table (add clinic_id, national_id, scoped patient_code unique)
   if (!hasColumn(db, 'patients', 'clinic_id')) {
     db.pragma('foreign_keys = OFF');
-    db.transaction(() => {
-      db.prepare(`
-        CREATE TABLE patients_new (
-          id                      INTEGER PRIMARY KEY AUTOINCREMENT,
-          clinic_id               INTEGER NOT NULL REFERENCES clinics(id) ON DELETE CASCADE,
-          patient_code            TEXT    NOT NULL,
-          full_name               TEXT    NOT NULL,
-          date_of_birth           TEXT,
-          age                     INTEGER,
-          phone                   TEXT    NOT NULL,
-          secondary_phone         TEXT,
-          address                 TEXT,
-          national_id             TEXT,
-          emergency_contact_name  TEXT,
-          emergency_contact_phone TEXT,
-          blood_type              TEXT    CHECK(blood_type IN ('A+','A-','B+','B-','AB+','AB-','O+','O-',NULL)),
-          created_at              TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-          updated_at              TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-          UNIQUE(clinic_id, patient_code)
-        )
-      `).run();
-      db.prepare(`
-        INSERT INTO patients_new (
-          id, clinic_id, patient_code, full_name, date_of_birth, age, phone,
-          secondary_phone, address, emergency_contact_name, emergency_contact_phone,
-          blood_type, created_at, updated_at
-        )
-        SELECT id, 1, patient_code, full_name, date_of_birth, age, phone,
-               secondary_phone, address, emergency_contact_name, emergency_contact_phone,
-               blood_type, created_at, updated_at
-        FROM patients
-      `).run();
-      db.prepare('DROP TABLE patients').run();
-      db.prepare('ALTER TABLE patients_new RENAME TO patients').run();
-    })();
-    db.pragma('foreign_keys = ON');
+    try {
+      db.transaction(() => {
+        db.prepare(`
+          CREATE TABLE patients_new (
+            id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+            clinic_id               INTEGER NOT NULL REFERENCES clinics(id) ON DELETE CASCADE,
+            patient_code            TEXT    NOT NULL,
+            full_name               TEXT    NOT NULL,
+            date_of_birth           TEXT,
+            age                     INTEGER,
+            phone                   TEXT    NOT NULL DEFAULT '',
+            secondary_phone         TEXT,
+            address                 TEXT,
+            national_id             TEXT,
+            emergency_contact_name  TEXT,
+            emergency_contact_phone TEXT,
+            blood_type              TEXT    CHECK(blood_type IN ('A+','A-','B+','B-','AB+','AB-','O+','O-',NULL)),
+            created_at              TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+            updated_at              TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+            UNIQUE(clinic_id, patient_code)
+          )
+        `).run();
+        db.prepare(`
+          INSERT INTO patients_new (
+            id, clinic_id, patient_code, full_name, date_of_birth, age, phone,
+            secondary_phone, address, emergency_contact_name, emergency_contact_phone,
+            blood_type, created_at, updated_at
+          )
+          SELECT id, 1, patient_code, full_name, date_of_birth, age, phone,
+                 secondary_phone, address, emergency_contact_name, emergency_contact_phone,
+                 blood_type, created_at, updated_at
+          FROM patients
+        `).run();
+        db.prepare('DROP TABLE patients').run();
+        db.prepare('ALTER TABLE patients_new RENAME TO patients').run();
+      })();
+    } finally {
+      db.pragma('foreign_keys = ON');
+    }
+    const fkIssues = db.pragma('foreign_key_check');
+    if (fkIssues.length > 0) console.warn('[Schema] foreign_key_check after patients rebuild:', fkIssues.length);
   } else {
     ensureColumn(db, 'patients', 'national_id', 'TEXT');
   }
@@ -526,6 +636,7 @@ function upgradeLegacySchema(db) {
   // Upgrade appointments
   ensureColumn(db, 'appointments', 'clinic_id', 'INTEGER NOT NULL DEFAULT 1');
   ensureColumn(db, 'appointments', 'service_fee', 'REAL NOT NULL DEFAULT 0');
+  makeAppointmentTimeNullable(db);
 
   // Upgrade visits
   ensureColumn(db, 'visits', 'clinic_id', 'INTEGER NOT NULL DEFAULT 1');
@@ -542,10 +653,18 @@ function upgradeLegacySchema(db) {
   ensureColumn(db, 'visits', 'living_children_female', 'INTEGER');
   ensureColumn(db, 'visits', 'last_delivery_interval', 'REAL');
   ensureColumn(db, 'visits', 'last_delivery_unit', 'TEXT');
+  ensureColumn(db, 'visits', 'last_delivery_type', 'TEXT');
+  ensureColumn(db, 'visits', 'last_delivery_cs_count', 'INTEGER');
   ensureColumn(db, 'visits', 'requested_labs_json', 'TEXT');
   ensureColumn(db, 'visits', 'other_lab_requested', 'TEXT');
   ensureColumn(db, 'visits', 'lab_results_json', 'TEXT');
+  ensureColumn(db, 'visits', 'lab_result_dates_json', 'TEXT');
   ensureColumn(db, 'visits', 'other_lab_results', 'TEXT');
+  ensureColumn(db, 'visits', 'hsg_notes', 'TEXT');
+  ensureColumn(db, 'visits', 'lap_notes', 'TEXT');
+  ensureColumn(db, 'visits', 'triage_lock_user_id', 'INTEGER');
+  ensureColumn(db, 'visits', 'triage_lock_token', 'TEXT');
+  ensureColumn(db, 'visits', 'triage_lock_expires_at', 'TEXT');
 
   // The visit state machine supports cancellation before consultation. Rebuild legacy
   // SQLite tables whose CHECK constraint predates that state, preserving every row and FK.
@@ -589,59 +708,68 @@ function upgradeLegacySchema(db) {
   ensureColumn(db, 'drugs', 'clinic_id', 'INTEGER');
   ensureColumn(db, 'drugs', 'is_custom', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'drugs', 'trade_name_ar', 'TEXT');
+  ensureColumn(db, 'drugs', 'search_alias_ar', 'TEXT');
   ensureColumn(db, 'drugs', 'default_dosage_ar', 'TEXT');
   ensureColumn(db, 'drugs', 'default_frequency_ar', 'TEXT');
   ensureColumn(db, 'drugs', 'default_duration_ar', 'TEXT');
   ensureColumn(db, 'drugs', 'default_instructions_ar', 'TEXT');
+  ensureColumn(db, 'prescription_items', 'drug_id', 'INTEGER REFERENCES drugs(id) ON DELETE SET NULL');
   ensureColumn(db, 'templates', 'clinic_id', 'INTEGER');
   ensureColumn(db, 'templates', 'updated_at', 'TEXT');
   ensureColumn(db, 'templates', 'is_report_template', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(db, 'templates', 'source_template_id', 'INTEGER');
+  ensureColumn(db, 'templates', 'is_hidden', 'INTEGER NOT NULL DEFAULT 0');
 
   // Upgrade financial_records (allow nullable patient_id + 'card' payment_method + extra cols)
   const finSqlRow = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='financial_records'").get();
   if (finSqlRow && (!hasColumn(db, 'financial_records', 'clinic_id') || !finSqlRow.sql.includes("'card'"))) {
     const legacyFinancialValue = (column, fallback = 'NULL') => hasColumn(db, 'financial_records', column) ? column : fallback;
     db.pragma('foreign_keys = OFF');
-    db.transaction(() => {
-      db.prepare(`
-        CREATE TABLE financial_records_new (
-          id             INTEGER PRIMARY KEY AUTOINCREMENT,
-          clinic_id      INTEGER NOT NULL REFERENCES clinics(id) ON DELETE CASCADE,
-          visit_id       INTEGER REFERENCES visits(id) ON DELETE SET NULL,
-          appointment_id INTEGER REFERENCES appointments(id) ON DELETE SET NULL,
-          patient_id     INTEGER REFERENCES patients(id) ON DELETE SET NULL,
-          service_type   TEXT    NOT NULL,
-          amount         REAL    NOT NULL DEFAULT 0,
-          payment_method TEXT    NOT NULL CHECK(payment_method IN ('cash','insurance','card')),
-          is_refund      INTEGER NOT NULL DEFAULT 0,
-          refund_amount  REAL    NOT NULL DEFAULT 0,
-          refund_reason  TEXT,
-          refund_of_id   INTEGER REFERENCES financial_records(id) ON DELETE SET NULL,
-          notes          TEXT,
-          recorded_by    INTEGER REFERENCES users(id),
-          recorded_at    TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-          recorded_local_date TEXT
-        )
-      `).run();
-      db.prepare(`
-        INSERT INTO financial_records_new (
-          id, clinic_id, visit_id, appointment_id, patient_id, service_type, amount,
-          payment_method, is_refund, refund_amount, refund_reason, refund_of_id,
-          notes, recorded_by, recorded_at, recorded_local_date
-        )
-        SELECT id, ${legacyFinancialValue('clinic_id', '1')}, ${legacyFinancialValue('visit_id')},
-               ${legacyFinancialValue('appointment_id')}, ${legacyFinancialValue('patient_id')},
-               service_type, amount, payment_method, ${legacyFinancialValue('is_refund', '0')},
-               ${legacyFinancialValue('refund_amount', '0')}, ${legacyFinancialValue('refund_reason')},
-               ${legacyFinancialValue('refund_of_id')}, ${legacyFinancialValue('notes')},
-               ${legacyFinancialValue('recorded_by')}, ${legacyFinancialValue('recorded_at', "strftime('%Y-%m-%dT%H:%M:%fZ','now')")},
-               ${legacyFinancialValue('recorded_local_date')}
-        FROM financial_records
-      `).run();
-      db.prepare('DROP TABLE financial_records').run();
-      db.prepare('ALTER TABLE financial_records_new RENAME TO financial_records').run();
-    })();
-    db.pragma('foreign_keys = ON');
+    try {
+      db.transaction(() => {
+        db.prepare(`
+          CREATE TABLE financial_records_new (
+            id             INTEGER PRIMARY KEY AUTOINCREMENT,
+            clinic_id      INTEGER NOT NULL REFERENCES clinics(id) ON DELETE CASCADE,
+            visit_id       INTEGER REFERENCES visits(id) ON DELETE SET NULL,
+            appointment_id INTEGER REFERENCES appointments(id) ON DELETE SET NULL,
+            patient_id     INTEGER REFERENCES patients(id) ON DELETE SET NULL,
+            service_type   TEXT    NOT NULL,
+            amount         REAL    NOT NULL DEFAULT 0,
+            payment_method TEXT    NOT NULL CHECK(payment_method IN ('cash','insurance','card')),
+            is_refund      INTEGER NOT NULL DEFAULT 0,
+            refund_amount  REAL    NOT NULL DEFAULT 0,
+            refund_reason  TEXT,
+            refund_of_id   INTEGER REFERENCES financial_records(id) ON DELETE SET NULL,
+            notes          TEXT,
+            recorded_by    INTEGER REFERENCES users(id),
+            recorded_at    TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+            recorded_local_date TEXT
+          )
+        `).run();
+        db.prepare(`
+          INSERT INTO financial_records_new (
+            id, clinic_id, visit_id, appointment_id, patient_id, service_type, amount,
+            payment_method, is_refund, refund_amount, refund_reason, refund_of_id,
+            notes, recorded_by, recorded_at, recorded_local_date
+          )
+          SELECT id, ${legacyFinancialValue('clinic_id', '1')}, ${legacyFinancialValue('visit_id')},
+                 ${legacyFinancialValue('appointment_id')}, ${legacyFinancialValue('patient_id')},
+                 service_type, amount, payment_method, ${legacyFinancialValue('is_refund', '0')},
+                 ${legacyFinancialValue('refund_amount', '0')}, ${legacyFinancialValue('refund_reason')},
+                 ${legacyFinancialValue('refund_of_id')}, ${legacyFinancialValue('notes')},
+                 ${legacyFinancialValue('recorded_by')}, ${legacyFinancialValue('recorded_at', "strftime('%Y-%m-%dT%H:%M:%fZ','now')")},
+                 ${legacyFinancialValue('recorded_local_date')}
+          FROM financial_records
+        `).run();
+        db.prepare('DROP TABLE financial_records').run();
+        db.prepare('ALTER TABLE financial_records_new RENAME TO financial_records').run();
+      })();
+    } finally {
+      db.pragma('foreign_keys = ON');
+    }
+    const fkIssues = db.pragma('foreign_key_check');
+    if (fkIssues.length > 0) console.warn('[Schema] foreign_key_check after financial_records rebuild:', fkIssues.length);
   }
   ensureColumn(db, 'financial_records', 'refund_of_id', 'INTEGER');
   ensureColumn(db, 'financial_records', 'recorded_local_date', 'TEXT');
@@ -676,26 +804,32 @@ function upgradeLegacySchema(db) {
 const CREATE_INDEXES = [
   // Clinics & Users
   `CREATE INDEX IF NOT EXISTS idx_clinics_slug           ON clinics(slug)`,
+  `CREATE INDEX IF NOT EXISTS idx_clinics_plan           ON clinics(plan_id)`,
   `CREATE INDEX IF NOT EXISTS idx_users_clinic           ON users(clinic_id)`,
   `CREATE INDEX IF NOT EXISTS idx_auth_sessions_user     ON auth_sessions(user_id, expires_at)`,
   `CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_uniq ON users(email) WHERE email IS NOT NULL`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_users_superadmin_username_uniq ON users(LOWER(username)) WHERE clinic_id IS NULL`,
   `CREATE INDEX IF NOT EXISTS idx_invoices_clinic        ON subscription_invoices(clinic_id)`,
 
   // Patients
   `CREATE INDEX IF NOT EXISTS idx_patients_clinic        ON patients(clinic_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_patients_clinic_created ON patients(clinic_id, created_at DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_patients_phone         ON patients(clinic_id, phone)`,
+  `CREATE INDEX IF NOT EXISTS idx_patients_secondary_phone ON patients(clinic_id, secondary_phone)`,
   `CREATE INDEX IF NOT EXISTS idx_patients_code          ON patients(clinic_id, patient_code)`,
   `CREATE INDEX IF NOT EXISTS idx_patients_full_name     ON patients(clinic_id, full_name)`,
 
   // Appointments
   `CREATE INDEX IF NOT EXISTS idx_appointments_clinic    ON appointments(clinic_id)`,
   `CREATE INDEX IF NOT EXISTS idx_appointments_date      ON appointments(clinic_id, appointment_date)`,
+  `CREATE INDEX IF NOT EXISTS idx_appointments_date_status ON appointments(clinic_id, appointment_date, status)`,
   `CREATE INDEX IF NOT EXISTS idx_appointments_patient   ON appointments(patient_id)`,
   `CREATE INDEX IF NOT EXISTS idx_appointments_status    ON appointments(clinic_id, status)`,
 
   // Visits
   `CREATE INDEX IF NOT EXISTS idx_visits_clinic          ON visits(clinic_id)`,
   `CREATE INDEX IF NOT EXISTS idx_visits_patient         ON visits(patient_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_visits_clinic_patient_date ON visits(clinic_id, patient_id, visit_date DESC, id DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_visits_date            ON visits(clinic_id, visit_date)`,
   `CREATE INDEX IF NOT EXISTS idx_visits_status          ON visits(clinic_id, status)`,
   `CREATE INDEX IF NOT EXISTS idx_visits_appointment     ON visits(appointment_id)`,
@@ -713,12 +847,16 @@ const CREATE_INDEXES = [
 
   // Prescription items
   `CREATE INDEX IF NOT EXISTS idx_prescription_items_rx  ON prescription_items(prescription_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_prescription_items_drug ON prescription_items(drug_id)`,
 
   // Drugs
   `CREATE INDEX IF NOT EXISTS idx_drugs_clinic           ON drugs(clinic_id)`,
   `CREATE INDEX IF NOT EXISTS idx_drugs_trade_name       ON drugs(trade_name)`,
   `CREATE INDEX IF NOT EXISTS idx_drugs_generic_name     ON drugs(generic_name)`,
+  `CREATE INDEX IF NOT EXISTS idx_drugs_global_generic   ON drugs(generic_name COLLATE NOCASE) WHERE clinic_id IS NULL`,
   `CREATE INDEX IF NOT EXISTS idx_drugs_category         ON drugs(category)`,
+  `CREATE INDEX IF NOT EXISTS idx_prescription_templates_clinic ON prescription_templates(clinic_id, name)`,
+  `CREATE INDEX IF NOT EXISTS idx_clinic_drug_regimens_clinic ON clinic_drug_regimens(clinic_id, drug_id)`,
 
   // Templates
   `CREATE INDEX IF NOT EXISTS idx_templates_clinic       ON templates(clinic_id)`,
@@ -727,6 +865,8 @@ const CREATE_INDEXES = [
   // Financial
   `CREATE INDEX IF NOT EXISTS idx_financial_clinic       ON financial_records(clinic_id)`,
   `CREATE INDEX IF NOT EXISTS idx_financial_patient      ON financial_records(patient_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_financial_appointment  ON financial_records(clinic_id, appointment_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_financial_refund_of    ON financial_records(clinic_id, refund_of_id)`,
   `CREATE INDEX IF NOT EXISTS idx_financial_recorded_at  ON financial_records(clinic_id, recorded_at)`,
   `CREATE INDEX IF NOT EXISTS idx_financial_local_date   ON financial_records(clinic_id, recorded_local_date)`,
   `CREATE INDEX IF NOT EXISTS idx_financial_visit        ON financial_records(visit_id)`,
@@ -739,6 +879,8 @@ const CREATE_INDEXES = [
 
   // Ultrasound attachments
   `CREATE INDEX IF NOT EXISTS idx_ultrasound_clinic      ON ultrasound_attachments(clinic_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_ultrasound_patient     ON ultrasound_attachments(clinic_id, patient_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_ultrasound_consult     ON ultrasound_attachments(clinic_id, consultation_id)`,
   `CREATE INDEX IF NOT EXISTS idx_ultrasound_visit       ON ultrasound_attachments(visit_id)`,
 ];
 
@@ -941,6 +1083,108 @@ const CREATE_TRIGGERS = [
    BEGIN
      UPDATE clinics SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = OLD.id;
    END`,
+  `CREATE TRIGGER IF NOT EXISTS trg_patients_clinic_immutable
+   BEFORE UPDATE OF clinic_id ON patients FOR EACH ROW
+   WHEN NEW.clinic_id <> OLD.clinic_id
+   BEGIN SELECT RAISE(ABORT, 'Patient records cannot be moved between clinics.'); END`,
+  `CREATE TRIGGER IF NOT EXISTS trg_appointments_patient_tenant_insert
+   BEFORE INSERT ON appointments FOR EACH ROW
+   WHEN NOT EXISTS (SELECT 1 FROM patients p WHERE p.id = NEW.patient_id AND p.clinic_id = NEW.clinic_id)
+   BEGIN SELECT RAISE(ABORT, 'Cross-clinic patient link rejected.'); END`,
+  `CREATE TRIGGER IF NOT EXISTS trg_appointments_patient_tenant_update
+   BEFORE UPDATE OF clinic_id, patient_id ON appointments FOR EACH ROW
+   WHEN NOT EXISTS (SELECT 1 FROM patients p WHERE p.id = NEW.patient_id AND p.clinic_id = NEW.clinic_id)
+   BEGIN SELECT RAISE(ABORT, 'Cross-clinic patient link rejected.'); END`,
+  `CREATE TRIGGER IF NOT EXISTS trg_visits_tenant_links_insert
+   BEFORE INSERT ON visits FOR EACH ROW
+   WHEN NOT EXISTS (SELECT 1 FROM patients p WHERE p.id = NEW.patient_id AND p.clinic_id = NEW.clinic_id)
+     OR (NEW.appointment_id IS NOT NULL AND NOT EXISTS (
+       SELECT 1 FROM appointments a WHERE a.id = NEW.appointment_id AND a.clinic_id = NEW.clinic_id AND a.patient_id = NEW.patient_id
+     ))
+   BEGIN SELECT RAISE(ABORT, 'Cross-clinic patient or appointment link rejected.'); END`,
+  `CREATE TRIGGER IF NOT EXISTS trg_visits_tenant_links_update
+   BEFORE UPDATE OF clinic_id, patient_id, appointment_id ON visits FOR EACH ROW
+   WHEN NOT EXISTS (SELECT 1 FROM patients p WHERE p.id = NEW.patient_id AND p.clinic_id = NEW.clinic_id)
+     OR (NEW.appointment_id IS NOT NULL AND NOT EXISTS (
+       SELECT 1 FROM appointments a WHERE a.id = NEW.appointment_id AND a.clinic_id = NEW.clinic_id AND a.patient_id = NEW.patient_id
+     ))
+   BEGIN SELECT RAISE(ABORT, 'Cross-clinic patient or appointment link rejected.'); END`,
+  `CREATE TRIGGER IF NOT EXISTS trg_consultations_tenant_links_insert
+   BEFORE INSERT ON consultations FOR EACH ROW
+   WHEN NOT EXISTS (SELECT 1 FROM patients p WHERE p.id = NEW.patient_id AND p.clinic_id = NEW.clinic_id)
+     OR NOT EXISTS (SELECT 1 FROM visits v WHERE v.id = NEW.visit_id AND v.clinic_id = NEW.clinic_id AND v.patient_id = NEW.patient_id)
+   BEGIN SELECT RAISE(ABORT, 'Cross-clinic patient or visit link rejected.'); END`,
+  `CREATE TRIGGER IF NOT EXISTS trg_consultations_tenant_links_update
+   BEFORE UPDATE OF clinic_id, patient_id, visit_id ON consultations FOR EACH ROW
+   WHEN NOT EXISTS (SELECT 1 FROM patients p WHERE p.id = NEW.patient_id AND p.clinic_id = NEW.clinic_id)
+     OR NOT EXISTS (SELECT 1 FROM visits v WHERE v.id = NEW.visit_id AND v.clinic_id = NEW.clinic_id AND v.patient_id = NEW.patient_id)
+   BEGIN SELECT RAISE(ABORT, 'Cross-clinic patient or visit link rejected.'); END`,
+  `CREATE TRIGGER IF NOT EXISTS trg_prescriptions_tenant_links_insert
+   BEFORE INSERT ON prescriptions FOR EACH ROW
+   WHEN NOT EXISTS (SELECT 1 FROM patients p WHERE p.id = NEW.patient_id AND p.clinic_id = NEW.clinic_id)
+     OR (NEW.consultation_id IS NOT NULL AND NOT EXISTS (
+       SELECT 1 FROM consultations c WHERE c.id = NEW.consultation_id AND c.clinic_id = NEW.clinic_id AND c.patient_id = NEW.patient_id
+     ))
+   BEGIN SELECT RAISE(ABORT, 'Cross-clinic patient or consultation link rejected.'); END`,
+  `CREATE TRIGGER IF NOT EXISTS trg_prescriptions_tenant_links_update
+   BEFORE UPDATE OF clinic_id, patient_id, consultation_id ON prescriptions FOR EACH ROW
+   WHEN NOT EXISTS (SELECT 1 FROM patients p WHERE p.id = NEW.patient_id AND p.clinic_id = NEW.clinic_id)
+     OR (NEW.consultation_id IS NOT NULL AND NOT EXISTS (
+       SELECT 1 FROM consultations c WHERE c.id = NEW.consultation_id AND c.clinic_id = NEW.clinic_id AND c.patient_id = NEW.patient_id
+     ))
+   BEGIN SELECT RAISE(ABORT, 'Cross-clinic patient or consultation link rejected.'); END`,
+  `CREATE TRIGGER IF NOT EXISTS trg_financial_tenant_links_insert
+   BEFORE INSERT ON financial_records FOR EACH ROW
+   WHEN (NEW.patient_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM patients p WHERE p.id = NEW.patient_id AND p.clinic_id = NEW.clinic_id))
+     OR (NEW.visit_id IS NOT NULL AND NOT EXISTS (
+       SELECT 1 FROM visits v WHERE v.id = NEW.visit_id AND v.clinic_id = NEW.clinic_id AND (NEW.patient_id IS NULL OR v.patient_id = NEW.patient_id)
+     ))
+     OR (NEW.appointment_id IS NOT NULL AND NOT EXISTS (
+       SELECT 1 FROM appointments a WHERE a.id = NEW.appointment_id AND a.clinic_id = NEW.clinic_id AND (NEW.patient_id IS NULL OR a.patient_id = NEW.patient_id)
+     ))
+   BEGIN SELECT RAISE(ABORT, 'Cross-clinic financial patient link rejected.'); END`,
+  `CREATE TRIGGER IF NOT EXISTS trg_financial_tenant_links_update
+   BEFORE UPDATE OF clinic_id, patient_id, visit_id, appointment_id ON financial_records FOR EACH ROW
+   WHEN (NEW.patient_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM patients p WHERE p.id = NEW.patient_id AND p.clinic_id = NEW.clinic_id))
+     OR (NEW.visit_id IS NOT NULL AND NOT EXISTS (
+       SELECT 1 FROM visits v WHERE v.id = NEW.visit_id AND v.clinic_id = NEW.clinic_id AND (NEW.patient_id IS NULL OR v.patient_id = NEW.patient_id)
+     ))
+     OR (NEW.appointment_id IS NOT NULL AND NOT EXISTS (
+       SELECT 1 FROM appointments a WHERE a.id = NEW.appointment_id AND a.clinic_id = NEW.clinic_id AND (NEW.patient_id IS NULL OR a.patient_id = NEW.patient_id)
+     ))
+   BEGIN SELECT RAISE(ABORT, 'Cross-clinic financial patient link rejected.'); END`,
+  `CREATE TRIGGER IF NOT EXISTS trg_financial_refund_tenant_insert
+   BEFORE INSERT ON financial_records FOR EACH ROW
+   WHEN NEW.refund_of_id IS NOT NULL AND NOT EXISTS (
+     SELECT 1 FROM financial_records parent WHERE parent.id = NEW.refund_of_id AND parent.clinic_id = NEW.clinic_id
+   )
+   BEGIN SELECT RAISE(ABORT, 'Cross-clinic refund link rejected.'); END`,
+  `CREATE TRIGGER IF NOT EXISTS trg_financial_refund_tenant_update
+   BEFORE UPDATE OF clinic_id, refund_of_id ON financial_records FOR EACH ROW
+   WHEN NEW.refund_of_id IS NOT NULL AND NOT EXISTS (
+     SELECT 1 FROM financial_records parent WHERE parent.id = NEW.refund_of_id AND parent.clinic_id = NEW.clinic_id
+   )
+   BEGIN SELECT RAISE(ABORT, 'Cross-clinic refund link rejected.'); END`,
+  `CREATE TRIGGER IF NOT EXISTS trg_attachments_tenant_links_insert
+   BEFORE INSERT ON ultrasound_attachments FOR EACH ROW
+   WHEN (NEW.patient_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM patients p WHERE p.id = NEW.patient_id AND p.clinic_id = NEW.clinic_id))
+     OR (NEW.visit_id IS NOT NULL AND NOT EXISTS (
+       SELECT 1 FROM visits v WHERE v.id = NEW.visit_id AND v.clinic_id = NEW.clinic_id AND (NEW.patient_id IS NULL OR v.patient_id = NEW.patient_id)
+     ))
+     OR (NEW.consultation_id IS NOT NULL AND NOT EXISTS (
+       SELECT 1 FROM consultations c WHERE c.id = NEW.consultation_id AND c.clinic_id = NEW.clinic_id AND (NEW.patient_id IS NULL OR c.patient_id = NEW.patient_id)
+     ))
+   BEGIN SELECT RAISE(ABORT, 'Cross-clinic attachment patient link rejected.'); END`,
+  `CREATE TRIGGER IF NOT EXISTS trg_attachments_tenant_links_update
+   BEFORE UPDATE OF clinic_id, patient_id, visit_id, consultation_id ON ultrasound_attachments FOR EACH ROW
+   WHEN (NEW.patient_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM patients p WHERE p.id = NEW.patient_id AND p.clinic_id = NEW.clinic_id))
+     OR (NEW.visit_id IS NOT NULL AND NOT EXISTS (
+       SELECT 1 FROM visits v WHERE v.id = NEW.visit_id AND v.clinic_id = NEW.clinic_id AND (NEW.patient_id IS NULL OR v.patient_id = NEW.patient_id)
+     ))
+     OR (NEW.consultation_id IS NOT NULL AND NOT EXISTS (
+       SELECT 1 FROM consultations c WHERE c.id = NEW.consultation_id AND c.clinic_id = NEW.clinic_id AND (NEW.patient_id IS NULL OR c.patient_id = NEW.patient_id)
+     ))
+   BEGIN SELECT RAISE(ABORT, 'Cross-clinic attachment patient link rejected.'); END`,
 ];
 
 // ---------------------------------------------------------------------------
@@ -948,21 +1192,80 @@ const CREATE_TRIGGERS = [
 // ---------------------------------------------------------------------------
 
 /**
- * Generates a clinic-scoped patient code in the format PT-YYYYMMDD-XXXX.
- *
- * @param {import('better-sqlite3').Database} db - Database instance.
- * @param {number} clinicId - Tenant clinic ID.
- * @returns {string} Generated patient code.
+ * Migrates legacy patient codes to five-digit, clinic-scoped codes and stores
+ * only the last issued number per clinic so a deleted code is never reused.
+ * @param {import('better-sqlite3').Database} db
+ */
+function migratePatientCodes(db) {
+  db.prepare(`
+    CREATE TABLE IF NOT EXISTS patient_code_sequences (
+      clinic_id INTEGER PRIMARY KEY REFERENCES clinics(id) ON DELETE CASCADE,
+      last_issued INTEGER NOT NULL DEFAULT 0 CHECK(last_issued BETWEEN 0 AND 99999)
+    )
+  `).run();
+
+  const clinics = db.prepare('SELECT id FROM clinics ORDER BY id').all();
+  const patientsForClinic = db.prepare('SELECT id, patient_code FROM patients WHERE clinic_id = ? ORDER BY id');
+  const updateCode = db.prepare('UPDATE patients SET patient_code = ? WHERE id = ? AND clinic_id = ?');
+  const upsertSequence = db.prepare(`
+    INSERT INTO patient_code_sequences (clinic_id, last_issued) VALUES (?, ?)
+    ON CONFLICT(clinic_id) DO UPDATE SET last_issued = MAX(patient_code_sequences.last_issued, excluded.last_issued)
+  `);
+
+  db.transaction(() => {
+    for (const clinic of clinics) {
+      const patients = patientsForClinic.all(clinic.id);
+      const used = new Set(patients
+        .map((patient) => String(patient.patient_code || ''))
+        .filter((code) => /^\d{5}$/.test(code) && Number(code) > 0));
+      let nextCandidate = 1;
+
+      for (const patient of patients) {
+        const oldCode = String(patient.patient_code || '');
+        if (/^\d{5}$/.test(oldCode) && Number(oldCode) > 0) continue;
+        while (nextCandidate <= 99999 && used.has(String(nextCandidate).padStart(5, '0'))) nextCandidate += 1;
+        if (nextCandidate > 99999) {
+          if (used.has('00000')) throw new Error(`Clinic ${clinic.id} has reached the five-digit patient-code capacity.`);
+          updateCode.run('00000', patient.id, clinic.id);
+          used.add('00000');
+          continue;
+        }
+        const code = String(nextCandidate).padStart(5, '0');
+        updateCode.run(code, patient.id, clinic.id);
+        used.add(code);
+        nextCandidate += 1;
+      }
+
+      const lastIssued = used.size ? Array.from(used, Number).reduce((highest, value) => Math.max(highest, value), 0) : 0;
+      upsertSequence.run(clinic.id, lastIssued);
+    }
+  }).immediate();
+}
+
+/**
+ * Generates a clinic-scoped, five-digit patient code. Must be called inside
+ * the same SQLite transaction as the patient insert.
+ * @param {import('better-sqlite3').Database} db
+ * @param {number} clinicId
+ * @returns {string}
  */
 function generatePatientCode(db, clinicId = 1) {
-  const { clinicDate } = require('../utils/clinicTime');
-  const today = clinicDate(db, clinicId).replace(/-/g, '');
-  const prefix = `PT-${today}-`;
-  const row = db.prepare(
-    `SELECT COUNT(*) as cnt FROM patients WHERE clinic_id = ? AND patient_code LIKE ?`
-  ).get(clinicId, `${prefix}%`);
-  const seq = String((row.cnt || 0) + 1).padStart(4, '0');
-  return `${prefix}${seq}`;
+  db.prepare(`
+    INSERT OR IGNORE INTO patient_code_sequences (clinic_id, last_issued)
+    SELECT ?, COALESCE(MAX(CAST(patient_code AS INTEGER)), 0)
+    FROM patients
+    WHERE clinic_id = ? AND length(patient_code) = 5 AND patient_code NOT GLOB '*[^0-9]*'
+  `).run(clinicId, clinicId);
+  const row = db.prepare('SELECT last_issued FROM patient_code_sequences WHERE clinic_id = ?').get(clinicId);
+  if (!row) throw new Error('Patient-code sequence could not be initialized for this clinic.');
+  const next = Number(row.last_issued) + 1;
+  if (!Number.isInteger(next) || next > 99999) {
+    const error = new Error('This clinic has reached the maximum number of five-digit patient codes.');
+    error.statusCode = 409;
+    throw error;
+  }
+  db.prepare('UPDATE patient_code_sequences SET last_issued = ? WHERE clinic_id = ?').run(next, clinicId);
+  return String(next).padStart(5, '0');
 }
 
 /**
@@ -994,26 +1297,208 @@ function seedSubscriptionPlans(db) {
   }
 }
 
+function migratePlanFeatureEntitlements(db) {
+  const { CLINIC_FEATURES } = require('../utils/clinicFeatures');
+  db.prepare(`CREATE TABLE IF NOT EXISTS schema_migrations (
+    version TEXT PRIMARY KEY,
+    applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+  )`).run();
+  const version = 'plan_feature_entitlements_v1';
+  if (db.prepare('SELECT 1 FROM schema_migrations WHERE version = ?').get(version)) return;
+
+  const premium = new Set(['clinic_printing', 'assistant_lab_customization', 'structured_obgyn_prescription', 'daily_summary']);
+  const starterFeatures = JSON.stringify(CLINIC_FEATURES.filter((feature) => !premium.has(feature)));
+  const professionalFeatures = JSON.stringify(CLINIC_FEATURES);
+  db.transaction(() => {
+    db.prepare("UPDATE subscription_plans SET feature_flags_json = ? WHERE id = 'starter'").run(starterFeatures);
+    db.prepare("UPDATE subscription_plans SET feature_flags_json = ? WHERE id IN ('pro', 'enterprise')").run(professionalFeatures);
+    db.prepare('INSERT INTO schema_migrations (version) VALUES (?)').run(version);
+  })();
+}
+
+function migrateProfessionalDailySummaryEntitlement(db) {
+  const version = 'professional_daily_summary_entitlement_v1';
+  if (db.prepare('SELECT 1 FROM schema_migrations WHERE version = ?').get(version)) return;
+
+  const update = db.prepare('UPDATE subscription_plans SET feature_flags_json = ? WHERE id = ?');
+  db.transaction(() => {
+    for (const plan of db.prepare("SELECT id, feature_flags_json FROM subscription_plans WHERE id IN ('pro', 'enterprise')").all()) {
+      let features;
+      try { features = JSON.parse(plan.feature_flags_json || '[]'); } catch { features = []; }
+      if (!Array.isArray(features)) features = [];
+      if (!features.includes('daily_summary')) update.run(JSON.stringify([...features, 'daily_summary']), plan.id);
+    }
+    db.prepare('INSERT INTO schema_migrations (version) VALUES (?)').run(version);
+  })();
+}
+
+function migrateStarterDrugCatalogueEntitlement(db) {
+  const { CLINIC_FEATURES } = require('../utils/clinicFeatures');
+  const version = 'starter_drug_catalogue_entitlement_v1';
+  if (db.prepare('SELECT 1 FROM schema_migrations WHERE version = ?').get(version)) return;
+
+  const plan = db.prepare("SELECT feature_flags_json FROM subscription_plans WHERE id = 'starter'").get();
+  const unavailable = new Set(['drugs', 'clinic_printing', 'assistant_lab_customization', 'structured_obgyn_prescription', 'daily_summary']);
+  let starterFeatures = CLINIC_FEATURES.filter((feature) => !unavailable.has(feature));
+  try {
+    const saved = JSON.parse(plan?.feature_flags_json || 'null');
+    if (Array.isArray(saved)) starterFeatures = saved.filter((feature) => feature !== 'drugs');
+  } catch { /* Repair malformed starter entitlements using the safe default. */ }
+
+  db.transaction(() => {
+    db.prepare("UPDATE subscription_plans SET feature_flags_json = ? WHERE id = 'starter'").run(JSON.stringify(starterFeatures));
+    const higherPlans = db.prepare("SELECT id, feature_flags_json FROM subscription_plans WHERE id IN ('pro', 'enterprise')").all();
+    const updateHigherPlan = db.prepare('UPDATE subscription_plans SET feature_flags_json = ? WHERE id = ?');
+    for (const higherPlan of higherPlans) {
+      try {
+        const features = JSON.parse(higherPlan.feature_flags_json || '[]');
+        if (Array.isArray(features) && !features.includes('drugs')) {
+          updateHigherPlan.run(JSON.stringify([...features, 'drugs']), higherPlan.id);
+        }
+      } catch { /* Preserve malformed plan settings for explicit repair. */ }
+    }
+    const clinics = db.prepare("SELECT id, enabled_features_json FROM clinics WHERE plan_id = 'starter'").all();
+    const updateClinic = db.prepare('UPDATE clinics SET enabled_features_json = ? WHERE id = ?');
+    for (const clinic of clinics) {
+      try {
+        const enabled = JSON.parse(clinic.enabled_features_json || '[]');
+        if (Array.isArray(enabled) && enabled.includes('drugs')) {
+          updateClinic.run(JSON.stringify(enabled.filter((feature) => feature !== 'drugs')), clinic.id);
+        }
+      } catch { /* Preserve malformed clinic settings for explicit repair. */ }
+    }
+    db.prepare('INSERT INTO schema_migrations (version) VALUES (?)').run(version);
+  })();
+}
+
+function migrateRequiredClinicWorkflowFeatures(db) {
+  const version = 'required_clinic_workflow_features_v1';
+  if (db.prepare('SELECT 1 FROM schema_migrations WHERE version = ?').get(version)) return;
+
+  const required = ['patients', 'appointments', 'triage', 'consultations'];
+  const knownFeatures = new Set(CLINIC_FEATURES);
+  const readFeatures = (value) => {
+    try {
+      const parsed = JSON.parse(value || '[]');
+      return Array.isArray(parsed) ? [...new Set(parsed.filter((feature) => knownFeatures.has(feature)))] : [];
+    } catch { return []; }
+  };
+  const updatePlan = db.prepare('UPDATE subscription_plans SET feature_flags_json = ? WHERE id = ?');
+  const update = db.prepare('UPDATE clinics SET enabled_features_json = ? WHERE id = ?');
+  db.transaction(() => {
+    for (const plan of db.prepare('SELECT id, feature_flags_json FROM subscription_plans').all()) {
+      const features = readFeatures(plan.feature_flags_json);
+      const normalized = [...new Set([...features, ...required])];
+      if (normalized.length !== features.length || normalized.some((feature, index) => feature !== features[index])) {
+        updatePlan.run(JSON.stringify(normalized), plan.id);
+      }
+    }
+
+    const clinics = db.prepare(`
+      SELECT c.id, c.enabled_features_json, sp.feature_flags_json
+      FROM clinics c JOIN subscription_plans sp ON sp.id = c.plan_id
+    `).all();
+    for (const clinic of clinics) {
+      const enabled = readFeatures(clinic.enabled_features_json);
+      const planFeatures = readFeatures(clinic.feature_flags_json);
+      const normalized = [...new Set([...enabled, ...required.filter((feature) => planFeatures.includes(feature))])];
+      if (normalized.length !== enabled.length || normalized.some((feature, index) => feature !== enabled[index])) {
+        update.run(JSON.stringify(normalized), clinic.id);
+      }
+    }
+    db.prepare('INSERT INTO schema_migrations (version) VALUES (?)').run(version);
+  })();
+}
+
+const EGYPTIAN_DRUG_SOURCE_KEY = 'karem505/egyptian-drug-database@2026-06';
+
+function mapDrugCategory(drugClass) {
+  const value = String(drugClass || '').toUpperCase();
+  if (/ANTIBIOTIC|ANTIBACTERIAL/.test(value)) return 'antibiotic';
+  if (/ANALGES|NSAID|PAIN RELIEF|ANTIPYRETIC|MIGRAINE/.test(value)) return 'analgesic';
+  if (/VITAMIN|MULTIVITAMIN|SUPPLEMENT|MINERAL|IRON SUPPLEMENT|CALCIUM SUPPLEMENT/.test(value)) return 'supplement';
+  if (/OBSTETRIC|PREGNANCY|FERTILITY|TOCOLYTIC|OVULATION|LABOUR/.test(value)) return 'obstetric';
+  if (/GYNECO|GYNAECO|VAGINAL|CONTRACEPT|ESTROGEN|OESTROGEN|PROGEST/.test(value)) return 'gynecologic';
+  return 'other';
+}
+
+function mapDrugForm(route) {
+  const forms = {
+    'ORAL.SOLID': 'Oral solid', 'ORAL.LIQUID': 'Oral liquid', INJECTION: 'Injection',
+    TOPICAL: 'Topical', EFF: 'Effervescent', SPRAY: 'Spray', EYE: 'Eye preparation',
+    VAGINAL: 'Vaginal', MOUTH: 'Mouth/oral', RECTAL: 'Rectal', SOAP: 'Soap', EAR: 'Ear preparation',
+  };
+  return forms[String(route || '').trim().toUpperCase()] || null;
+}
+
 /**
- * Seeds the global Egyptian Ob/Gyn drug catalog if empty.
+ * Seeds the curated starter list, then imports the attributed, broad Egyptian
+ * market catalog once. The imported Arabic spellings are search aliases only;
+ * no dosing defaults or clinic-level records are created from this source.
  */
 function seedDrugs(db) {
   const existing = db.prepare('SELECT COUNT(*) as cnt FROM drugs').get();
-  if (existing.cnt > 0) return;
+  if (existing.cnt === 0) {
+    const insert = db.prepare(`
+      INSERT INTO drugs (clinic_id, trade_name, generic_name, category, strength, form, manufacturer,
+                         default_dosage, default_frequency, default_duration)
+      VALUES (NULL, @trade_name, @generic_name, @category, @strength, @form, @manufacturer,
+              @default_dosage, @default_frequency, @default_duration)
+    `);
+    db.transaction((drugs) => { for (const drug of drugs) insert.run(drug); })(DRUG_SEEDS);
+    console.log(`[Schema] Seeded ${DRUG_SEEDS.length} curated starter drugs.`);
+  }
 
+  if (db.prepare('SELECT 1 FROM global_catalog_imports WHERE source_key = ?').get(EGYPTIAN_DRUG_SOURCE_KEY)) return;
+
+  const drugDataPath = require.resolve('./seed-data/egyptian-drugs.json');
+  const egyptianDrugData = require(drugDataPath);
+
+  const existingGlobalMap = new Map();
+  for (const existing of db.prepare('SELECT id, trade_name, generic_name FROM drugs WHERE clinic_id IS NULL').all()) {
+    const key = `${String(existing.trade_name || '').trim().toLowerCase()}\0${String(existing.generic_name || '').trim().toLowerCase()}`;
+    if (!existingGlobalMap.has(key)) existingGlobalMap.set(key, existing.id);
+  }
+  const enrichExisting = db.prepare(`
+    UPDATE drugs SET
+      search_alias_ar = COALESCE(NULLIF(search_alias_ar, ''), ?),
+      form = COALESCE(NULLIF(form, ''), ?),
+      manufacturer = COALESCE(NULLIF(manufacturer, ''), ?)
+    WHERE id = ?
+  `);
   const insert = db.prepare(`
     INSERT INTO drugs (clinic_id, trade_name, generic_name, category, strength, form, manufacturer,
-                       default_dosage, default_frequency, default_duration)
-    VALUES (NULL, @trade_name, @generic_name, @category, @strength, @form, @manufacturer,
-            @default_dosage, @default_frequency, @default_duration)
+      is_custom, trade_name_ar, search_alias_ar, default_dosage, default_frequency, default_duration)
+    VALUES (NULL, ?, ?, ?, NULL, ?, ?, 0, NULL, ?, NULL, NULL, NULL)
   `);
 
-  const insertMany = db.transaction((drugs) => {
-    for (const drug of drugs) insert.run(drug);
-  });
-
-  insertMany(DRUG_SEEDS);
-  console.log(`[Schema] Seeded ${DRUG_SEEDS.length} drugs into the global catalog.`);
+  let imported = 0;
+  let matched = 0;
+  db.transaction((rows) => {
+    for (const row of rows) {
+      const tradeName = String(row?.commercial_name_en || '').trim().slice(0, 120);
+      if (!tradeName) continue;
+      const genericName = String(row.scientific_name || '').trim() || null;
+      if (!genericName) continue;
+      const arabicAlias = String(row.commercial_name_ar || '').trim().slice(0, 120) || null;
+      const form = mapDrugForm(row.route);
+      const manufacturer = String(row.manufacturer || '').trim() || null;
+      const key = `${tradeName.toLowerCase()}\0${genericName.toLowerCase()}`;
+      const priorId = existingGlobalMap.get(key);
+      if (priorId) {
+        enrichExisting.run(arabicAlias, form, manufacturer, priorId);
+        matched += 1;
+        continue;
+      }
+      const info = insert.run(tradeName, genericName, mapDrugCategory(row.drug_class), form, manufacturer, arabicAlias);
+      existingGlobalMap.set(key, info.lastInsertRowid);
+      imported += 1;
+    }
+    db.prepare('INSERT INTO global_catalog_imports (source_key, imported_count, matched_count) VALUES (?, ?, ?)')
+      .run(EGYPTIAN_DRUG_SOURCE_KEY, imported, matched);
+  })(egyptianDrugData);
+  delete require.cache[drugDataPath];
+  console.log(`[Schema] Imported ${imported} global Egyptian medicine records; matched ${matched} existing records.`);
 }
 
 /**
@@ -1191,6 +1676,44 @@ function seedDefaultAccounts(db) {
   }
 }
 
+function ensureDrugsFts(db) {
+  try {
+    const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'drugs_fts'").get();
+    db.exec(`
+      CREATE VIRTUAL TABLE IF NOT EXISTS drugs_fts USING fts5(
+        trade_name, generic_name, trade_name_ar, search_alias_ar,
+        content='drugs', content_rowid='id',
+        tokenize='unicode61 remove_diacritics 2'
+      );
+      CREATE TRIGGER IF NOT EXISTS trg_drugs_fts_ai AFTER INSERT ON drugs BEGIN
+        INSERT INTO drugs_fts(rowid, trade_name, generic_name, trade_name_ar, search_alias_ar)
+        VALUES (new.id, new.trade_name, new.generic_name, new.trade_name_ar, new.search_alias_ar);
+      END;
+      CREATE TRIGGER IF NOT EXISTS trg_drugs_fts_ad AFTER DELETE ON drugs BEGIN
+        INSERT INTO drugs_fts(drugs_fts, rowid, trade_name, generic_name, trade_name_ar, search_alias_ar)
+        VALUES ('delete', old.id, old.trade_name, old.generic_name, old.trade_name_ar, old.search_alias_ar);
+      END;
+      CREATE TRIGGER IF NOT EXISTS trg_drugs_fts_au AFTER UPDATE ON drugs BEGIN
+        INSERT INTO drugs_fts(drugs_fts, rowid, trade_name, generic_name, trade_name_ar, search_alias_ar)
+        VALUES ('delete', old.id, old.trade_name, old.generic_name, old.trade_name_ar, old.search_alias_ar);
+        INSERT INTO drugs_fts(rowid, trade_name, generic_name, trade_name_ar, search_alias_ar)
+        VALUES (new.id, new.trade_name, new.generic_name, new.trade_name_ar, new.search_alias_ar);
+      END;
+    `);
+    if (!exists) {
+      db.exec("INSERT INTO drugs_fts(drugs_fts) VALUES('rebuild')");
+    } else {
+      const ftsCount = db.prepare('SELECT COUNT(*) AS cnt FROM drugs_fts').get().cnt;
+      const drugCount = db.prepare('SELECT COUNT(*) AS cnt FROM drugs').get().cnt;
+      if (ftsCount === 0 && drugCount > 0) {
+        db.exec("INSERT INTO drugs_fts(drugs_fts) VALUES('rebuild')");
+      }
+    }
+  } catch (err) {
+    console.warn('[Schema] FTS5 drug index unavailable; falling back to LIKE search:', err.message);
+  }
+}
+
 /**
  * Runs all database migrations idempotently.
  * Safe to call on every application startup.
@@ -1214,6 +1737,15 @@ function runMigrations() {
 
   // 3. Upgrade any legacy single-tenant tables safely
   upgradeLegacySchema(db);
+  migratePatientCodes(db);
+
+  // 3a. Make plan entitlements configurable while preserving existing tier access.
+  migratePlanFeatureEntitlements(db);
+  migrateProfessionalDailySummaryEntitlement(db);
+  // Drug catalogue access is reserved for the Professional and Enterprise tiers.
+  migrateStarterDrugCatalogueEntitlement(db);
+  // Keep the essential appointment → triage → consultation workflow available on every tier.
+  migrateRequiredClinicWorkflowFeatures(db);
 
   // 4. Create indexes and triggers
   db.transaction(() => {
@@ -1227,6 +1759,7 @@ function runMigrations() {
 
   // 5. Seed reference data and default accounts
   seedDrugs(db);
+  ensureDrugsFts(db);
   seedStarterTemplates(db);
   seedDefaultAccounts(db);
   db.prepare(`

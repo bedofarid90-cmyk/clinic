@@ -4,10 +4,11 @@
  */
 
 import React, { useState, useEffect } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { useForm } from 'react-hook-form';
 import toast from 'react-hot-toast';
-import { Plus, Calendar, Search, XCircle, DollarSign, RotateCcw } from 'lucide-react';
+import { Plus, Calendar, Search, XCircle, DollarSign, RotateCcw, Stethoscope, Clock } from 'lucide-react';
 import { api } from '../../api/index';
 import { useAuthStore } from '../../store/authStore';
 import { Button } from '../../components/ui/Button';
@@ -16,10 +17,12 @@ import { Select } from '../../components/ui/Select';
 import { Modal } from '../../components/ui/Modal';
 import { Badge } from '../../components/ui/Badge';
 import { getStatusColor, getStatusLabel, getVisitTypeLabel } from '../../utils/formatters';
-import { clinicDate } from '../../utils/clinicTime';
+import { clinicDate, formatClinicTime } from '../../utils/clinicTime';
 import dayjs from 'dayjs';
 import { useLanguage } from '../../utils/LanguageContext';
 import { useConfirm } from '../../components/ui/ConfirmProvider';
+import { useReceptionInitialExam } from '../../components/layout/ReceptionInitialExamProvider';
+import { useDebounce } from '../../hooks/useDebounce';
 
 const VISIT_TYPES = [
   { value: 'new_consultation', label: 'New Consultation' },
@@ -30,13 +33,23 @@ const VISIT_TYPES = [
 
 export default function ReceptionAppointments() {
   const qc = useQueryClient();
-  const { t } = useLanguage();
+  const navigate = useNavigate();
+  const { t, language } = useLanguage();
   const confirm = useConfirm();
-  const { clinic } = useAuthStore();
+  const openInitialExam = useReceptionInitialExam();
+  const { clinic, user } = useAuthStore();
+  const { data: clinicProfile } = useQuery({ queryKey: ['clinic', 'profile'], queryFn: api.clinic.getProfile });
+  const initialExamSettings = clinicProfile?.data?.triage_settings;
+  const canReceptionPerformInitialExam = (Array.isArray(initialExamSettings?.allowed_user_ids)
+    && initialExamSettings.allowed_user_ids.includes(Number(user?.id)))
+    || initialExamSettings?.reception_can_perform === true;
   const [date, setDate] = useState(clinicDate(clinic?.timezone));
   const [showBook, setShowBook] = useState(false);
   const [patientSearch, setPatientSearch] = useState('');
   const [selectedPatient, setSelectedPatient] = useState(null);
+  const [creatingNewPatient, setCreatingNewPatient] = useState(false);
+  const [newPatientName, setNewPatientName] = useState('');
+  const [newPatientPhone, setNewPatientPhone] = useState('');
   const [paymentAppointment, setPaymentAppointment] = useState(null);
   const [paymentAmount, setPaymentAmount] = useState('');
   const [paymentMethod, setPaymentMethod] = useState('cash');
@@ -51,10 +64,11 @@ export default function ReceptionAppointments() {
     refetchInterval: 30_000,
   });
 
+  const debouncedPatientSearch = useDebounce(patientSearch, 300);
   const { data: patientResults } = useQuery({
-    queryKey: ['patients', { search: patientSearch }],
-    queryFn: () => api.patients.getAll({ search: patientSearch, limit: 8 }),
-    enabled: patientSearch.length > 1,
+    queryKey: ['patients', { search: debouncedPatientSearch }],
+    queryFn: () => api.patients.getAll({ search: debouncedPatientSearch, limit: 8 }),
+    enabled: debouncedPatientSearch.trim().length > 1,
   });
 
   const { data: refundableData, isLoading: loadingRefundable } = useQuery({
@@ -75,6 +89,38 @@ export default function ReceptionAppointments() {
   });
 
   const visitType = watch('visit_type');
+  const closeBookingModal = () => {
+    setShowBook(false);
+    setSelectedPatient(null);
+    setCreatingNewPatient(false);
+    setNewPatientName('');
+    setNewPatientPhone('');
+    setPatientSearch('');
+    reset({ visit_type: 'new_consultation', appointment_date: date, appointment_time: '', service_fee: clinic?.default_consultation_fee ?? 350, notes: '' });
+  };
+
+  const startNewPatientRegistration = () => {
+    setNewPatientName(patientSearch.trim());
+    setNewPatientPhone('');
+    setSelectedPatient(null);
+    setCreatingNewPatient(true);
+  };
+
+  const submitBooking = (values) => {
+    if (creatingNewPatient && newPatientName.trim().length < 2) {
+      toast.error(t('Patient name must be at least 2 characters.'));
+      return;
+    }
+    bookAppt.mutate(values);
+  };
+
+  const showBookingValidationError = (invalidFields) => {
+    const firstError = Object.values(invalidFields).find(Boolean);
+    toast.error(typeof firstError?.message === 'string'
+      ? t(firstError.message)
+      : t('Please check the required appointment fields.'));
+  };
+
   useEffect(() => {
     const feeMap = {
       new_consultation: clinic?.default_consultation_fee ?? 350,
@@ -88,16 +134,29 @@ export default function ReceptionAppointments() {
   }, [visitType, clinic, setValue]);
 
   const bookAppt = useMutation({
-    mutationFn: (d) => api.appointments.create({ ...d, patient_id: selectedPatient.id }),
-    onSuccess: () => {
-      toast.success(t('Appointment booked!'));
-      qc.invalidateQueries({ queryKey: ['appointments'] });
-      setShowBook(false);
-      setSelectedPatient(null);
-      setPatientSearch('');
-      reset({ visit_type: 'new_consultation', appointment_date: date, appointment_time: '', service_fee: clinic?.default_consultation_fee ?? 350, notes: '' });
+    mutationFn: (d) => {
+      const payload = {
+        ...d,
+        appointment_time: typeof d.appointment_time === 'string' && d.appointment_time.trim()
+          ? d.appointment_time.trim()
+          : null,
+      };
+      if (creatingNewPatient) {
+        payload.new_patient = { full_name: newPatientName.trim(), phone: newPatientPhone.trim() };
+      } else {
+        payload.patient_id = selectedPatient?.id;
+      }
+      return api.appointments.create(payload);
     },
-    onError: (err) => toast.error(err?.response?.data?.message || err.message || t('Booking failed')),
+    onSuccess: (response) => {
+      toast.success(response?.data?.patient_created ? t('Patient and appointment booked') : t('Appointment booked!'));
+      qc.invalidateQueries({ queryKey: ['appointments'] });
+      if (response?.data?.patient_created) qc.invalidateQueries({ queryKey: ['patients'] });
+      closeBookingModal();
+    },
+    onError: (err) => toast.error(err?.response?.data?.code === 'PLAN_LIMIT_REACHED'
+      ? t('Patient limit reached for your current plan. Upgrade your plan to add more patients.')
+      : err?.response?.data?.message || err.message || t('Booking failed')),
   });
 
   const checkIn = useMutation({
@@ -167,7 +226,7 @@ export default function ReceptionAppointments() {
     <div className="space-y-5 animate-fade-in">
       <div className="flex items-center justify-between flex-wrap gap-3">
         <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100">{t('Appointments')}</h1>
-        <Button size="sm" leftIcon={<Plus size={14} />} onClick={() => setShowBook(true)}>{t('Book Appointment')}</Button>
+        <Button size="sm" leftIcon={<Plus size={14} />} onClick={() => { reset({ visit_type: 'new_consultation', appointment_date: date, appointment_time: '', service_fee: clinic?.default_consultation_fee ?? 350, notes: '' }); setShowBook(true); }}>{t('Book Appointment')}</Button>
       </div>
 
       <div className="flex items-center gap-3 flex-wrap">
@@ -188,7 +247,7 @@ export default function ReceptionAppointments() {
           <table className="w-full text-sm">
             <thead className="bg-slate-50 dark:bg-slate-800 text-xs font-semibold text-slate-600 dark:text-slate-400 uppercase tracking-wide">
               <tr>
-                {['Time', 'Patient', 'Code', 'Type', 'Fee', 'Payment', 'Status', 'Action'].map(h => (
+                {['Time', 'Patient', 'Type', 'Fee', 'Payment', 'Status', 'Action'].map(h => (
                   <th key={h} className="px-4 py-3 text-left">{t(h)}</th>
                 ))}
               </tr>
@@ -198,7 +257,6 @@ export default function ReceptionAppointments() {
                 <tr key={a.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/50">
                   <td className="px-4 py-3 font-mono text-xs text-slate-600 dark:text-slate-400">{a.appointment_time || '—'}</td>
                   <td className="px-4 py-3 font-medium text-slate-900 dark:text-slate-100">{a.patient_name}</td>
-                  <td className="px-4 py-3 text-xs font-mono text-primary-600 dark:text-primary-400">{a.patient_code}</td>
                   <td className="px-4 py-3">
                     <Badge variant="default" size="sm">{t(getVisitTypeLabel(a.visit_type))}</Badge>
                   </td>
@@ -235,10 +293,20 @@ export default function ReceptionAppointments() {
                     </div>
                   </td>
                   <td className="px-4 py-3">
-                    <Badge className={getStatusColor(a.status)} size="sm" dot>{t(getStatusLabel(a.status))}</Badge>
+                    <div className="flex flex-col items-start gap-1">
+                      <Badge className={getStatusColor(a.status)} size="sm" dot>{t(getStatusLabel(a.status))}</Badge>
+                      {a.checked_in_at && <span className="inline-flex items-center gap-1 text-xs text-slate-500" dir="auto">
+                        <Clock size={12} />{t('Arrival')}: <time dateTime={a.checked_in_at} dir="ltr">{formatClinicTime(a.checked_in_at, clinic?.timezone, language)}</time>
+                      </span>}
+                    </div>
                   </td>
                   <td className="px-4 py-3">
                     <div className="flex items-center gap-2">
+                      {canReceptionPerformInitialExam && ['checked_in', 'in_triage', 'ready_for_doctor', 'in_consultation'].includes(a.status) && (
+                        <Button size="xs" variant="outline" disabled={a.triage_locked} title={a.triage_locked ? t('Initial examination is being edited by another team member. You can open it after they finish.') : undefined} leftIcon={<Stethoscope size={12} />} onClick={() => openInitialExam(a)}>
+                          {t(a.triage_locked ? a.triage_lock_owned_by_current_user ? 'Initial examination open in another tab' : 'Initial examination currently being edited' : a.status === 'in_consultation' ? 'Update Initial Examination' : 'Perform Initial Examination')}
+                        </Button>
+                      )}
                       {a.status === 'booked' && (
                         <Button size="xs" variant="success" loading={checkIn.isPending} onClick={() => checkIn.mutate(a.id)}>
                           Check In
@@ -265,17 +333,16 @@ export default function ReceptionAppointments() {
 
       <Modal
         isOpen={showBook}
-        onClose={() => { setShowBook(false); setSelectedPatient(null); setPatientSearch(''); reset(); }}
+        onClose={closeBookingModal}
         title={t('Book New Appointment')}
         size="md"
       >
         <div className="space-y-4">
-          {!selectedPatient ? (
+          {!selectedPatient && !creatingNewPatient ? (
             <div>
               <Input
                 label={t('Search Patient')}
-                required
-                placeholder={t('Name, phone, or patient code...')}
+                placeholder={t('Patient name, phone, or code...')}
                 leftAddon={<Search size={14} />}
                 value={patientSearch}
                 onChange={e => setPatientSearch(e.target.value)}
@@ -289,26 +356,44 @@ export default function ReceptionAppointments() {
                       onClick={() => { setSelectedPatient(p); setPatientSearch(''); }}
                     >
                       <p className="text-sm font-medium text-slate-900 dark:text-slate-100">{p.full_name}</p>
-                      <p className="text-xs text-slate-500">{p.patient_code} · {p.phone}</p>
+                      <p className="text-xs text-slate-500">{p.phone}</p>
                     </div>
                   ))}
                 </div>
               )}
+              {patientSearch.trim().length >= 2 && <div className="mt-3 rounded-lg border border-dashed border-primary-300 p-3 dark:border-primary-800">
+                {searchedPatients.some(patient => patient.full_name.trim().toLocaleLowerCase() === patientSearch.trim().toLocaleLowerCase()) && <p className="mb-2 text-xs text-amber-700 dark:text-amber-300">{t('A patient with this exact name already exists. Select her if this is the same patient, or create a separate file if she is a different patient.')}</p>}
+                <Button type="button" size="sm" variant="outline" onClick={startNewPatientRegistration}>
+                  {t('Create a new patient file')}: {patientSearch.trim()}
+                </Button>
+              </div>}
             </div>
-          ) : (
+          ) : selectedPatient ? (
             <div className="flex items-center justify-between bg-primary-50 dark:bg-primary-900/20 rounded-lg px-3 py-2">
               <div>
                 <p className="text-sm font-semibold text-primary-800 dark:text-primary-200">{selectedPatient.full_name}</p>
-                <p className="text-xs text-primary-600 dark:text-primary-400">{selectedPatient.patient_code} · {selectedPatient.phone}</p>
+                <p className="text-xs text-primary-600 dark:text-primary-400">{selectedPatient.phone}</p>
               </div>
               <button type="button" onClick={() => setSelectedPatient(null)} className="text-xs text-primary-600 hover:text-primary-800">
                 {t('Change')}
               </button>
             </div>
+          ) : (
+            <div className="space-y-3 rounded-lg border border-primary-200 bg-primary-50/60 p-3 dark:border-primary-900 dark:bg-primary-950/20">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <p className="text-sm font-semibold text-primary-800 dark:text-primary-200">{t('New patient')}</p>
+                  <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">{t('A patient file and unique patient code will be created automatically when you book the appointment.')}</p>
+                </div>
+                <button type="button" onClick={() => { setCreatingNewPatient(false); setPatientSearch(newPatientName); }} className="text-xs text-primary-700 hover:underline dark:text-primary-300">{t('Search existing patient')}</button>
+              </div>
+              <Input label={t('Full Name')} required minLength={2} maxLength={200} value={newPatientName} onChange={event => setNewPatientName(event.target.value)} />
+              <Input label={t('Phone (optional)')} placeholder="01xxxxxxxxx" maxLength={50} value={newPatientPhone} onChange={event => setNewPatientPhone(event.target.value)} />
+            </div>
           )}
 
-          {selectedPatient && (
-            <form onSubmit={handleSubmit(d => bookAppt.mutate(d))} className="space-y-3">
+          {(selectedPatient || creatingNewPatient) && (
+            <form onSubmit={handleSubmit(submitBooking, showBookingValidationError)} className="space-y-3">
               <Select
                 label={t('Visit Type')}
                 required
@@ -317,7 +402,13 @@ export default function ReceptionAppointments() {
                 {...register('visit_type', { required: t('Visit type required') })}
               />
               <div className="grid grid-cols-2 gap-3">
-                <Input label={t('Date')} type="date" required {...register('appointment_date', { required: true })} />
+                <Input
+                  label={t('Date')}
+                  type="date"
+                  required
+                  error={errors.appointment_date?.message}
+                  {...register('appointment_date', { required: t('Appointment date is required.') })}
+                />
                 <div>
                   <Input label={t('Time')} type="time" {...register('appointment_time')} />
                   <p className="mt-1 text-xs text-slate-500">{t('Leave blank if the appointment has no set time.')}</p>
@@ -333,7 +424,7 @@ export default function ReceptionAppointments() {
               />
               <Input label={t('Notes')} placeholder={t('Optional notes...')} {...register('notes')} />
               <div className="flex justify-end gap-3 pt-2 border-t border-slate-200 dark:border-slate-700">
-                <Button type="button" variant="secondary" onClick={() => { setShowBook(false); setSelectedPatient(null); reset(); }}>
+                <Button type="button" variant="secondary" onClick={closeBookingModal}>
                   {t('Cancel')}
                 </Button>
                 <Button type="submit" loading={bookAppt.isPending}>{t('Book Appointment')}</Button>
@@ -359,7 +450,7 @@ export default function ReceptionAppointments() {
                   setRefundPaymentId(e.target.value);
                   setRefundAmount(selected ? String(selected.refundable_amount) : '');
                 }} options={[{ value: '', label: t('Select a payment') }, ...refundablePayments.map(p => ({ value: String(p.id), label: `#${p.id} · ${clinic?.currency || 'EGP'} ${p.refundable_amount} ${t('remaining')}` }))]} />
-                <Input label={`${t('Refund Amount (EGP)')} (${clinic?.currency || 'EGP'})`} type="number" min="0.01" max={refundablePayments.find(p => String(p.id) === refundPaymentId)?.refundable_amount || 0} step="0.01" required value={refundAmount} onChange={e => setRefundAmount(e.target.value)} />
+                <Input label={`${t('Refund Amount')} (${clinic?.currency || 'EGP'})`} type="number" min="0.01" max={refundablePayments.find(p => String(p.id) === refundPaymentId)?.refundable_amount || 0} step="0.01" required value={refundAmount} onChange={e => setRefundAmount(e.target.value)} />
                 <Input label={t('Refund Reason')} required maxLength={500} value={refundReason} onChange={e => setRefundReason(e.target.value)} />
                 <div className="flex justify-end gap-2 border-t pt-3 dark:border-slate-700">
                   <Button type="button" variant="secondary" onClick={() => setRefundAppointment(null)}>{t('Cancel')}</Button>
@@ -385,7 +476,7 @@ export default function ReceptionAppointments() {
               <p className="text-xs text-slate-500">{t('Remaining Balance')}: {clinic?.currency || 'EGP'} {paymentAppointment.remaining_balance}</p>
             </div>
             <Input
-              label={`${t('Amount (EGP)')} (${clinic?.currency || 'EGP'})`}
+              label={`${t('Amount')} (${clinic?.currency || 'EGP'})`}
               type="number"
               min="0.01"
               max={paymentAppointment.remaining_balance}

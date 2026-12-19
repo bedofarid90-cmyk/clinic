@@ -19,6 +19,7 @@ import { formatCurrency, getVisitTypeLabel } from '../../utils/formatters';
 import { useAuthStore } from '../../store/authStore';
 import { clinicDate } from '../../utils/clinicTime';
 import { useLanguage } from '../../utils/LanguageContext';
+import { useDebounce } from '../../hooks/useDebounce';
 
 const SERVICE_TYPES = [
   { value: 'new_consultation', label: 'New Consultation' },
@@ -50,10 +51,11 @@ export default function ReceptionFinancial() {
 
   const isRefund = watch('is_refund');
 
+  const debouncedPatientSearch = useDebounce(patientSearch, 300);
   const { data: patientResults } = useQuery({
-    queryKey: ['patients', { search: patientSearch }],
-    queryFn: () => api.patients.getAll({ search: patientSearch, limit: 6 }),
-    enabled: showRecord && patientSearch.length > 1,
+    queryKey: ['patients', { search: debouncedPatientSearch }],
+    queryFn: () => api.patients.getAll({ search: debouncedPatientSearch, limit: 6 }),
+    enabled: showRecord && debouncedPatientSearch.trim().length > 1,
   });
 
   const { data: monthlyData, isLoading: monthlyLoading } = useQuery({
@@ -129,7 +131,7 @@ export default function ReceptionFinancial() {
             <div className="text-center py-12 text-slate-400 text-sm">{t('Loading monthly summary...')}</div>
           ) : (
             <>
-              <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
                 <StatCard title={t('Gross Income')} value={formatCurrency(monthly?.summary?.gross_income || 0)} icon={<DollarSign size={18} />} />
                 <StatCard title={t('Total Refunds')} value={formatCurrency(monthly?.summary?.total_refunds || 0)} icon={<DollarSign size={18} />} iconBg="bg-red-50 dark:bg-red-900/20" iconColor="text-red-500" />
                 <StatCard title={t('Net Income')} value={formatCurrency(monthly?.summary?.net_income || 0)} icon={<TrendingUp size={18} />} iconBg="bg-green-50 dark:bg-green-900/20" iconColor="text-green-600" />
@@ -171,7 +173,7 @@ export default function ReceptionFinancial() {
             <div>
               <Input
                 label={t('Patient (Optional)')}
-                placeholder={t('Search patient name or phone...')}
+                placeholder={t('Search patient by name, phone, or code...')}
                 leftAddon={<Search size={14} />}
                 value={patientSearch}
                 onChange={e => setPatientSearch(e.target.value)}
@@ -185,7 +187,7 @@ export default function ReceptionFinancial() {
                       onClick={() => { setSelectedPatient(p); setPatientSearch(''); }}
                     >
                       <p className="font-medium text-slate-900 dark:text-slate-100">{p.full_name}</p>
-                      <p className="text-slate-400">{p.patient_code} · {p.phone}</p>
+                      <p className="text-slate-400">{p.phone}</p>
                     </div>
                   ))}
                 </div>
@@ -193,7 +195,7 @@ export default function ReceptionFinancial() {
             </div>
           ) : (
             <div className="flex items-center justify-between bg-primary-50 dark:bg-primary-900/20 rounded-lg px-3 py-2 text-xs">
-              <span className="font-medium text-primary-800 dark:text-primary-200">{selectedPatient.full_name} ({selectedPatient.patient_code})</span>
+              <span className="font-medium text-primary-800 dark:text-primary-200">{selectedPatient.full_name}</span>
               <button type="button" onClick={() => setSelectedPatient(null)} className="text-primary-600">{t('Clear')}</button>
             </div>
           )}
@@ -223,7 +225,7 @@ export default function ReceptionFinancial() {
           )}
           <Input label={t('Notes')} placeholder={t('Optional notes...')} {...register('notes')} />
           <div className="flex justify-end gap-3 pt-2 border-t border-slate-200 dark:border-slate-700">
-            <Button type="button" variant="secondary" onClick={() => { setShowRecord(false); reset(); }}>{t('Cancel')}</Button>
+            <Button type="button" variant="secondary" onClick={() => { setShowRecord(false); setSelectedPatient(null); setPatientSearch(''); reset(); }}>{t('Cancel')}</Button>
             <Button type="submit" loading={recordPayment.isPending}>{t('Record Payment')}</Button>
           </div>
         </form>

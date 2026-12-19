@@ -6,7 +6,10 @@
   "scripts": {
     "start": "node src/index.js",
     "dev": "nodemon src/index.js",
-    "backup": "node src/utils/backup.js"
+    "backup": "node src/utils/backup.js",
+    "restore": "node scripts/restore-backup.js",
+    "check": "node scripts/check-syntax.js",
+    "test": "node --test tests/*.test.js"
   },
   "dependencies": {
     "archiver": "^6.0.2",

@@ -14,7 +14,7 @@ node src/utils/backup.js
 if errorlevel 1 goto backupFailed
 
 echo.
-echo  Backup complete! Check the backups\ folder.
+echo  Backup complete! Check the server\backups\ folder.
 echo.
 pause
 exit /b 0

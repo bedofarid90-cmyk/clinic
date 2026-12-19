@@ -33,12 +33,18 @@ import ObGynPrescriptionPrint from '../../components/ObGynPrescriptionPrint';
 import MedicalReportPrint from '../../components/MedicalReportPrint';
 import { useLanguage } from '../../utils/LanguageContext';
 import { useConfirm } from '../../components/ui/ConfirmProvider';
+import { getMedicalHistoryEntries } from '../../utils/medicalHistory';
+import { formatLastDelivery } from '../../utils/obgynPrescriptionHeader';
+import { displayAttachmentFilename } from '../../utils/attachmentFilename';
+import { getLatestPreviousObgynData } from '../../utils/obgynFollowUp';
+import { getPatientAge } from '../../utils/patientAge';
+import { getArabicDrugRegimen } from '../../utils/arabicDrugRegimen';
 
 export default function ConsultationPage() {
   const { visitId } = useParams();
   const navigate = useNavigate();
   const qc = useQueryClient();
-  const { t } = useLanguage();
+  const { t, language } = useLanguage();
   const confirm = useConfirm();
   const { clinic, user } = useAuthStore();
   const printRef = useRef();
@@ -51,17 +57,25 @@ export default function ConsultationPage() {
 
   const [activeTab, setActiveTab] = useState('consultation');
   const [showDrugSearch, setShowDrugSearch] = useState(false);
+  const [selectedDrug, setSelectedDrug] = useState(null);
+  const [editingRxItemIndex, setEditingRxItemIndex] = useState(null);
+  const [drugRegimenDraft, setDrugRegimenDraft] = useState({ default_dosage_ar: '', default_frequency_ar: '', default_duration_ar: '', default_instructions_ar: '' });
+  const [showRxTemplateManager, setShowRxTemplateManager] = useState(false);
+  const [showRxTemplateSave, setShowRxTemplateSave] = useState(false);
+  const [rxTemplateName, setRxTemplateName] = useState('');
+  const [editingRxTemplateId, setEditingRxTemplateId] = useState(null);
   const [templateTarget, setTemplateTarget] = useState(null); // 'ultrasound_report' | 'operative_notes'
   const [rxItems, setRxItems] = useState([]);
   const [printableItems, setPrintableItems] = useState([]);
   const [obgynPrintItems, setObgynPrintItems] = useState([]);
   const [obGynPrintRequest, setObGynPrintRequest] = useState(0);
-  const [obgynData, setObgynData] = useState({ type: 'obs', labs: [], measurements: {}, gyn_findings: [] });
+  const [obgynData, setObgynData] = useState({ type: 'obs', labs: [], measurements: {}, gyn_findings: [], hsg_notes: '', lap_notes: '' });
   const [drugSearch, setDrugSearch] = useState('');
   const [usWeeks, setUsWeeks] = useState('');
   const [usDays, setUsDays] = useState('');
   const [attachmentNote, setAttachmentNote] = useState('');
   const [showReportModal, setShowReportModal] = useState(false);
+  const [completionInProgress, setCompletionInProgress] = useState(false);
   const [reportTemplateId, setReportTemplateId] = useState('');
   const [reportFormValues, setReportFormValues] = useState({});
   const [reportToPrint, setReportToPrint] = useState(null);
@@ -76,12 +90,15 @@ export default function ConsultationPage() {
     queryFn: api.clinic.getProfile,
   });
   const clinicProfile = clinicProfileData?.data || clinic;
-  const isProPrintClinic = ['pro', 'enterprise'].includes(clinicProfile?.plan_id);
+  const hasClinicPrintDesign = clinicProfile?.plan_features?.includes('clinic_printing');
+  const hasStructuredPrescription = clinicProfile?.plan_features?.includes('structured_obgyn_prescription');
+  const hasDrugCatalogue = Boolean(clinicProfile?.plan_features?.includes('drugs') && clinicProfile?.enabled_features?.includes('drugs'));
+  const hasClinicalTemplates = Boolean(clinicProfile?.plan_features?.includes('templates') && clinicProfile?.enabled_features?.includes('templates'));
   const parseLayout = (value) => { try { return value ? JSON.parse(value) : null; } catch { return null; } };
   const { data: logoBlob } = useQuery({
     queryKey: ['clinic', 'template', 'logo'],
     queryFn: () => api.clinic.getPrintTemplate('logo'),
-    enabled: isProPrintClinic && Boolean(clinicProfile?.has_clinic_logo),
+    enabled: hasClinicPrintDesign && Boolean(clinicProfile?.has_clinic_logo),
     staleTime: Infinity,
     retry: false,
   });
@@ -89,7 +106,7 @@ export default function ConsultationPage() {
   const { data: prescriptionTemplateBlob } = useQuery({
     queryKey: ['clinic', 'template', 'prescription'],
     queryFn: () => api.clinic.getPrintTemplate('prescription'),
-    enabled: isProPrintClinic && Boolean(clinicProfile?.has_prescription_template),
+    enabled: hasClinicPrintDesign && Boolean(clinicProfile?.has_prescription_template),
     staleTime: Infinity,
     retry: false,
   });
@@ -108,16 +125,23 @@ export default function ConsultationPage() {
   }, [prescriptionTemplateBlob]);
 
   const visit = visitData?.data;
+  const medicalHistoryEntries = getMedicalHistoryEntries(visit, t);
+  const visitParaCount = visit?.para_first != null || visit?.para_second != null
+    ? (Number(visit?.para_first) || 0) + (Number(visit?.para_second) || 0)
+    : (visit?.para ?? 0);
   const consultation = visit?.consultation;
+  const consultationVisit = visit ? {
+    ...visit,
+    hsg_notes: obgynData.hsg_notes ?? visit.hsg_notes,
+    lap_notes: obgynData.lap_notes ?? visit.lap_notes,
+  } : visit;
 
   const { data: patientHistoryData } = useQuery({
     queryKey: ['patient', visit?.patient_id, 'visits'],
     queryFn: () => api.patients.getVisitHistory(visit.patient_id),
-    enabled: Boolean(visit?.patient_id && isProPrintClinic),
+    enabled: Boolean(visit?.patient_id && (hasStructuredPrescription || hasClinicPrintDesign)),
   });
-  const previousObgynReport = (patientHistoryData?.data?.emr || []).find((entry) =>
-    entry.id !== visit?.id && dayjs(entry.visit_date).isBefore(dayjs(visit?.visit_date)) && entry.consultations?.some((item) => item.obgyn_data)
-  ) || null;
+  const previousObgynData = getLatestPreviousObgynData(patientHistoryData?.data?.emr, visit);
 
   useEffect(() => {
     if (!consultation) return;
@@ -125,12 +149,21 @@ export default function ConsultationPage() {
     setObgynData({
       type: 'obs', labs: [], other_lab: '', male_fetuses: '', female_fetuses: '', report_date: clinicDate(clinic?.timezone),
       measurements: {}, gyn_findings: [], gyn_notes: '', ultrasound_notes: '', ...saved,
+      hsg_notes: visit?.hsg_notes || '', lap_notes: visit?.lap_notes || '',
     });
-  }, [consultation?.id, consultation?.obgyn_data_json, clinic?.timezone]);
+  }, [consultation?.id, consultation?.obgyn_data_json, clinic?.timezone, visit?.id]);
 
   const startConsult = useMutation({
     mutationFn: api.consultations.create,
     onSuccess: () => qc.invalidateQueries({ queryKey: ['visit', visitId] }),
+    onError: (error) => {
+      if (error?.response?.data?.code === 'TRIAGE_LOCKED') {
+        toast.error(t('This visit is currently being edited by another team member. Please try again after they finish.'), { duration: 8000 });
+        navigate('/doctor/queue', { replace: true });
+        return;
+      }
+      toast.error(error?.response?.data?.message || t('Could not start the consultation. Please try again.'));
+    },
   });
 
   // React Query v5 compatible auto-start consultation
@@ -187,23 +220,159 @@ export default function ConsultationPage() {
   const { data: templatesData } = useQuery({
     queryKey: ['templates'],
     queryFn: () => api.templates.getAll(),
+    enabled: hasClinicalTemplates,
   });
 
   const { data: drugsData } = useQuery({
     queryKey: ['drugs', 'search', drugSearch],
-    queryFn: () => api.drugs.search(drugSearch),
-    enabled: showDrugSearch && drugSearch.length > 0,
+    queryFn: () => api.drugs.search(drugSearch, { limit: 100 }),
+    enabled: hasDrugCatalogue && showDrugSearch && drugSearch.length > 0,
   });
 
   const { data: favData } = useQuery({
     queryKey: ['drugs', 'favorites'],
     queryFn: api.drugs.getFavorites,
+    enabled: hasDrugCatalogue,
   });
+
+  const { data: prescriptionTemplatesData } = useQuery({
+    queryKey: ['prescription-templates'],
+    queryFn: api.prescriptions.getTemplates,
+  });
+
+  const { data: drugAlternativesData, isLoading: alternativesLoading } = useQuery({
+    queryKey: ['drug-alternatives', selectedDrug?.id],
+    queryFn: () => api.drugs.getAlternatives(selectedDrug.id),
+    enabled: Boolean(selectedDrug?.id),
+  });
+
+  const prescriptionTemplates = prescriptionTemplatesData?.data || [];
+
+  const saveRxTemplate = useMutation({
+    mutationFn: (payload) => editingRxTemplateId
+      ? api.prescriptions.updateTemplate(editingRxTemplateId, payload)
+      : api.prescriptions.createTemplate(payload),
+    onSuccess: () => {
+      toast.success(t(editingRxTemplateId ? 'Prescription template updated.' : 'Prescription template saved.'));
+      qc.invalidateQueries({ queryKey: ['prescription-templates'] });
+      setShowRxTemplateSave(false);
+      setShowRxTemplateManager(false);
+      setEditingRxTemplateId(null);
+      setRxTemplateName('');
+    },
+    onError: (err) => toast.error(t(err?.response?.data?.message || 'Could not save prescription template.')),
+  });
+
+  const deleteRxTemplate = useMutation({
+    mutationFn: api.prescriptions.deleteTemplate,
+    onSuccess: () => {
+      toast.success(t('Prescription template deleted.'));
+      qc.invalidateQueries({ queryKey: ['prescription-templates'] });
+    },
+    onError: (err) => toast.error(t(err?.response?.data?.message || 'Could not delete prescription template.')),
+  });
+
+  const saveDrugRegimen = (drugId, payload) => api.drugs.saveRegimen(drugId, payload)
+    .then(() => {
+      qc.invalidateQueries({ queryKey: ['drugs'] });
+      qc.invalidateQueries({ queryKey: ['drugs', 'favorites'] });
+    });
+
+  const openReusablePrescription = async (template) => {
+    if (rxItems.length && !(await confirm(t('Replace the current draft with this saved prescription?')))) return;
+    setRxItems((template.items || []).map((item) => ({ ...item })));
+    setShowRxTemplateManager(false);
+    toast.success(t('Prescription template loaded into the current draft.'));
+  };
+
+  const openTemplateForEditing = (template) => {
+    setRxItems((template.items || []).map((item) => ({ ...item })));
+    setEditingRxTemplateId(template.id);
+    setRxTemplateName(template.name);
+    setShowRxTemplateManager(false);
+    setShowRxTemplateSave(true);
+  };
+
+  const submitReusablePrescription = () => {
+    if (!rxItems.length) {
+      toast.error(t('Add at least one medicine before saving a prescription template.'));
+      return;
+    }
+    saveRxTemplate.mutate({ name: rxTemplateName.trim(), items: rxItems });
+  };
+
+  const addDrugToDraft = (drug) => {
+    const nextItem = {
+      drug_id: drug.id,
+      drug_name: drug.trade_name_ar || drug.trade_name,
+      generic_name: drug.generic_name || '',
+      dosage: drug.default_dosage_ar || '',
+      frequency: drug.default_frequency_ar || '',
+      duration: drug.default_duration_ar || '',
+      instructions: drug.default_instructions_ar || '',
+    };
+    setRxItems((prev) => editingRxItemIndex == null
+      ? [...prev, nextItem]
+      : prev.map((item, index) => index === editingRxItemIndex ? nextItem : item));
+    setEditingRxItemIndex(null);
+    setShowDrugSearch(false);
+    setDrugSearch('');
+    setSelectedDrug(null);
+  };
+
+  const openDrugSearch = () => {
+    setEditingRxItemIndex(null);
+    setSelectedDrug(null);
+    setDrugSearch('');
+    setShowDrugSearch(true);
+  };
+
+  const closeDrugSearch = () => {
+    setShowDrugSearch(false);
+    setDrugSearch('');
+    setSelectedDrug(null);
+    setEditingRxItemIndex(null);
+  };
+
+  const openDrugReplacement = (item, index) => {
+    setEditingRxItemIndex(index);
+    setSelectedDrug(null);
+    setDrugRegimenDraft({ default_dosage_ar: '', default_frequency_ar: '', default_duration_ar: '', default_instructions_ar: '' });
+    setDrugSearch(item.generic_name || item.drug_name || '');
+    setShowDrugSearch(true);
+  };
+
+  const openFavoriteDrug = (drug) => {
+    setEditingRxItemIndex(null);
+    setDrugSearch(drug.generic_name || drug.trade_name || drug.trade_name_ar || '');
+    setSelectedDrug(drug);
+    setDrugRegimenDraft(getArabicDrugRegimen(drug));
+    setShowDrugSearch(true);
+  };
+
+  const selectDrugForPrescription = (drug) => {
+    setSelectedDrug(drug);
+    setDrugRegimenDraft(getArabicDrugRegimen(drug));
+  };
+
+  const saveRegimenAndAddDrug = async () => {
+    if (!selectedDrug) return;
+    if (!Object.values(drugRegimenDraft).some((value) => String(value || '').trim())) {
+      toast.error(t('Enter at least one Arabic regimen field before saving it for the clinic.'));
+      return;
+    }
+    try {
+      await saveDrugRegimen(selectedDrug.id, drugRegimenDraft);
+      addDrugToDraft({ ...selectedDrug, ...drugRegimenDraft });
+      toast.success(t('Arabic regimen saved for this clinic and added to the prescription.'));
+    } catch (error) {
+      toast.error(error?.response?.data?.message || t('Could not save Arabic regimen.'));
+    }
+  };
 
   const saveConsult = useMutation({
     mutationFn: (d) => api.consultations.update(consultation?.id, d),
     onSuccess: () => {
-      toast.success(t('Notes saved.'));
       qc.invalidateQueries({ queryKey: ['visit', visitId] });
     },
     onError: (err) => toast.error(err?.response?.data?.message || t('Failed to save')),
@@ -211,13 +380,15 @@ export default function ConsultationPage() {
 
   const consultationPayload = (values) => ({
     ...values,
-    ...(isProPrintClinic ? { obgyn_data: obgynData } : {}),
+    hsg_notes: obgynData.hsg_notes ?? visit?.hsg_notes ?? '',
+    lap_notes: obgynData.lap_notes ?? visit?.lap_notes ?? '',
+    ...(hasStructuredPrescription ? { obgyn_data: obgynData } : {}),
   });
 
   const savePrescription = useMutation({
     mutationFn: () => api.prescriptions.create({ consultation_id: consultation?.id, items: rxItems }),
     onSuccess: () => {
-      toast.success(t('Prescription saved.'));
+      toast.success(t('Patient prescription saved.'));
       setRxItems([]);
       qc.invalidateQueries({ queryKey: ['visit', visitId] });
     },
@@ -233,6 +404,41 @@ export default function ConsultationPage() {
     },
     onError: (err) => toast.error(err?.response?.data?.message || t('Failed to complete')),
   });
+
+  const finishConsultation = async () => {
+    if (!consultation?.id || completionInProgress) return;
+    if (rxItems.some((item) => !String(item.drug_name || '').trim())) {
+      toast.error(t('Complete each medicine name before finishing the consultation.'));
+      return;
+    }
+    if (!(await confirm(t('Save & complete this consultation?'), { tone: 'primary' }))) return;
+
+    setCompletionInProgress(true);
+    try {
+      // Persist all consultation fields, including the current ultrasound follow-up,
+      // before any transition to the completed state.
+      await saveConsult.mutateAsync(consultationPayload(getValues()));
+
+      // Prescription items that are still in the editor are unsaved drafts.
+      // Store them before completing, then remove them from local draft state.
+      if (rxItems.length > 0) {
+        try {
+          await api.prescriptions.create({ consultation_id: consultation.id, items: rxItems });
+          setRxItems([]);
+          qc.invalidateQueries({ queryKey: ['visit', visitId] });
+        } catch (error) {
+          toast.error(error?.response?.data?.message || t('Failed to save prescription'));
+          return;
+        }
+      }
+
+      await completeConsult.mutateAsync();
+    } catch {
+      // saveConsult and completeConsult show their own localized error messages.
+    } finally {
+      setCompletionInProgress(false);
+    }
+  };
 
   const uploadMutation = useMutation({
     mutationFn: api.uploads.uploadUltrasound,
@@ -278,6 +484,7 @@ export default function ConsultationPage() {
 
   const lmpDate = visit?.lmp_date;
   const todayInClinic = clinicDate(clinic?.timezone);
+  const patientAge = getPatientAge(visit, todayInClinic);
   const gestAge = lmpDate ? calculateGestationalAge(lmpDate, todayInClinic) : null;
   const edd = lmpDate ? calculateEDD(lmpDate) : null;
   const usEDD = (usWeeks && visit) ? calculateEDDFromUltrasound(todayInClinic, parseInt(usWeeks, 10), parseInt(usDays || '0', 10)) : null;
@@ -286,8 +493,8 @@ export default function ConsultationPage() {
   if (!visit) return <div className="text-center py-12 text-slate-400">{t('Visit not found.')}</div>;
 
   const TABS = [
-    { id: 'consultation', label: isProPrintClinic ? t('Prescription') : t('Consultation'), icon: FileText },
-    ...(!isProPrintClinic ? [{ id: 'prescription', label: t('Prescription'), icon: Pill }] : []),
+    { id: 'consultation', label: hasStructuredPrescription ? t('Prescription') : t('Consultation'), icon: FileText },
+    ...(!hasStructuredPrescription ? [{ id: 'prescription', label: t('Prescription'), icon: Pill }] : []),
     { id: 'pregnancy',    label: t('Pregnancy'),    icon: Baby },
     { id: 'history',      label: t('EMR History'),  icon: History },
     { id: 'attachments',  label: `${t('Attachments')} (${visit.attachments?.length || 0})`, icon: Paperclip },
@@ -307,7 +514,7 @@ export default function ConsultationPage() {
   const printSelectedMedicalReport = () => {
     if (!selectedReportTemplate) return;
     const autoValues = {
-      patient_name: visit?.full_name || '—', patient_code: visit?.patient_code || '—', age: visit?.age ?? '—',
+      patient_name: visit?.full_name || '—', patient_code: '', age: patientAge ?? '—',
       clinic_name: clinicProfile?.name || 'العيادة', doctor_name: visit?.doctor_name || user?.full_name || clinicProfile?.owner_name || 'الطبيب',
       date: dayjs(todayInClinic).locale('ar').format('DD/MM/YYYY'),
       gestational_age: gestAge ? `${gestAge.weeks} أسبوعًا و${gestAge.days} يومًا` : 'غير مسجل',
@@ -330,6 +537,7 @@ export default function ConsultationPage() {
       return;
     }
     const content = selectedReportTemplate.content.replace(/\{\{([a-zA-Z0-9_]+)(?:\|[^{}]+)?\}\}/g, (_match, key) => {
+      if (key === 'patient_code') return '';
       const value = autoValues[key] ?? reportFormValues[key];
       return String(value ?? '').trim() || '—';
     });
@@ -341,7 +549,15 @@ export default function ConsultationPage() {
     ? allTemplates.filter(t => t.category === templateTarget || t.category === 'general')
     : [];
   const printableRxItems = rxItems.length ? rxItems : consultation?.prescriptions?.[0]?.items || [];
-  const previousObgynData = previousObgynReport?.consultations?.find((item) => item.obgyn_data)?.obgyn_data || null;
+  const drugSearchResults = (drugsData?.data || []).filter((drug) => {
+    if (editingRxItemIndex == null) return true;
+    const original = rxItems[editingRxItemIndex];
+    const originalGeneric = String(original?.generic_name || '').trim().toLocaleLowerCase();
+    const candidateGeneric = String(drug.generic_name || '').trim().toLocaleLowerCase();
+    if (!originalGeneric || !candidateGeneric || originalGeneric !== candidateGeneric) return false;
+    return original?.drug_id != null ? drug.id !== original.drug_id
+      : String(drug.trade_name_ar || drug.trade_name).toLowerCase() !== String(original?.drug_name || '').toLowerCase();
+  });
 
   return (
     <div className="space-y-4 animate-fade-in">
@@ -351,18 +567,21 @@ export default function ConsultationPage() {
           <div>
             <h1 className="text-lg font-bold text-slate-900 dark:text-slate-100">{visit.full_name}</h1>
             <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-500 mt-1">
-              <span>{visit.patient_code}</span>
-              <span>{t('Age')}: {visit.age ?? '?'}</span>
+              <span>{t('Age')}: {patientAge ?? '—'}</span>
               <span>{t('Date of Birth')}: {visit.date_of_birth || '—'}</span>
               <span>{t('Phone')}: {visit.phone || '—'}</span>
-              <span>{t('Blood Type')}: {visit.blood_type || '?'}</span>
               <span>{t('Address')}: {visit.address || '—'}</span>
-              {visit.bp_systolic && <span>{t('BP')}: {visit.bp_systolic}/{visit.bp_diastolic}</span>}
-              {visit.weight_kg && <span>{t('Weight')}: {visit.weight_kg} {t('kg')}</span>}
+              {visit.bp_systolic != null && visit.bp_diastolic != null && <span>{t('BP')}: {visit.bp_systolic}/{visit.bp_diastolic}</span>}
+              {visit.weight_kg != null && <span>{t('Weight (kg)')}: {visit.weight_kg}</span>}
+              {visit.pulse_bpm != null && <span>{t('Pulse (bpm)')}: {visit.pulse_bpm}</span>}
+              {visit.temperature_celsius != null && <span>{t('Temperature (°C)')}: {visit.temperature_celsius}</span>}
               {visit.gravida !== null && visit.gravida !== undefined && (
-                <span>G{visit.gravida} P{visit.para ?? 0} A{visit.abortions ?? 0}</span>
+                <span>{t('Pregnancies (G)')}: {visit.gravida} · {t('Births (P)')}: {visitParaCount} · {t('Abortions (A)')}: {visit.abortions ?? 0} · {t('Ectopic Pregnancies (E)')}: {visit.ectopic_pregnancies ?? 0} · {t('Living Children (L)')}: {visit.living_children_male != null || visit.living_children_female != null ? `M${visit.living_children_male ?? 0}/F${visit.living_children_female ?? 0}` : visit.living_children ?? 0}</span>
               )}
+              <span>{t('Last Delivery Interval (LD)')}: {formatLastDelivery(visit)}</span>
+              <span>{t('Last Menstrual Period (LMP)')}: {visit.lmp_date || '—'}</span>
               {visit.chief_complaint && <span>{t('Chief Complaint')}: {visit.chief_complaint}</span>}
+              {visit.triage_notes && <span>{t('Initial Examination Notes / Other Comments')}: {visit.triage_notes}</span>}
             </div>
             {gestAge && (
               <Badge variant="purple" className="mt-1.5" dot>
@@ -380,11 +599,11 @@ export default function ConsultationPage() {
               size="sm" variant="outline" leftIcon={<Save size={14} />}
               loading={saveConsult.isPending}
               disabled={!consultation?.id}
-              onClick={handleSubmit(d => saveConsult.mutate(consultationPayload(d)))}
+              onClick={handleSubmit(d => saveConsult.mutate(consultationPayload(d), { onSuccess: () => toast.success(t('Notes saved.')) }))}
             >
               {t('Save Notes')}
             </Button>
-            {isProPrintClinic && (
+            {hasStructuredPrescription && (
               <Button
                 size="sm" variant="secondary" leftIcon={<Printer size={14} />}
                 onClick={triggerObGynPrint}
@@ -395,14 +614,9 @@ export default function ConsultationPage() {
             {consultation && !consultation.is_completed && (
               <Button
                 size="sm" variant="success" leftIcon={<CheckCircle size={14} />}
-                loading={completeConsult.isPending}
-                onClick={async () => {
-                  if (await confirm(t('Save & complete this consultation?'), { tone: 'primary' })) {
-                    saveConsult.mutate(consultationPayload(getValues()), {
-                      onSuccess: () => completeConsult.mutate(),
-                    });
-                  }
-                }}
+                loading={completionInProgress || completeConsult.isPending}
+                disabled={completionInProgress || saveConsult.isPending || savePrescription.isPending}
+                onClick={finishConsultation}
               >
                 {t('Complete')}
               </Button>
@@ -410,6 +624,34 @@ export default function ConsultationPage() {
           </div>
         </div>
       </div>
+
+      <section className="grid grid-cols-1 gap-3 rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-700 dark:bg-slate-900 sm:grid-cols-2">
+        <Textarea
+          label={t('HSG Notes')}
+          rows={2}
+          maxLength={4000}
+          value={obgynData.hsg_notes ?? visit.hsg_notes ?? ''}
+          onChange={(event) => setObgynData((current) => ({ ...current, hsg_notes: event.target.value }))}
+        />
+        <Textarea
+          label={t('Lap Notes')}
+          rows={2}
+          maxLength={4000}
+          value={obgynData.lap_notes ?? visit.lap_notes ?? ''}
+          onChange={(event) => setObgynData((current) => ({ ...current, lap_notes: event.target.value }))}
+        />
+        <p className="text-xs text-slate-500 sm:col-span-2">{t('Changes to HSG and Lap notes are saved with consultation notes or when the consultation is completed.')}</p>
+      </section>
+
+      {medicalHistoryEntries.length > 0 && !hasStructuredPrescription && <section className="rounded-xl border border-amber-200 bg-amber-50/70 p-4 dark:border-amber-900/60 dark:bg-amber-950/20">
+        <h2 className="mb-3 text-sm font-bold text-slate-800 dark:text-slate-100">{t('Patient Medical History')}</h2>
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          {medicalHistoryEntries.map(({ field, label, value }) => <div key={field} className="min-w-0 rounded-lg bg-white/80 p-3 text-sm dark:bg-slate-900/70">
+            <strong className="mb-1 block text-slate-700 dark:text-slate-300">{label}</strong>
+            <p className="whitespace-pre-wrap break-words text-slate-600 dark:text-slate-400">{value}</p>
+          </div>)}
+        </div>
+      </section>}
 
       {/* Tab Navigation */}
       <div className="flex gap-1 bg-slate-100 dark:bg-slate-800 p-1 rounded-xl overflow-x-auto">
@@ -433,20 +675,25 @@ export default function ConsultationPage() {
 
       {/* Tab: Consultation Notes */}
       {activeTab === 'consultation' && (
-        isProPrintClinic ? (
+        hasStructuredPrescription ? (
           <div className="space-y-4 animate-fade-in">
             <ObGynSheetFields
               value={obgynData}
               onChange={setObgynData}
               t={t}
-              visit={visit}
+              visit={consultationVisit}
               patient={patientHistoryData?.data?.patient || visit}
               clinic={clinicProfile}
               logoUrl={clinicLogoUrl}
               previousData={previousObgynData}
               printItems={printableRxItems}
               draftItems={rxItems}
-              onEditPrescription={() => setShowDrugSearch(true)}
+              prescriptionActions={<>
+                <Button size="xs" variant="outline" leftIcon={<Save size={12} />} disabled={!rxItems.length} onClick={() => { setEditingRxTemplateId(null); setRxTemplateName(''); setShowRxTemplateSave(true); }}>{t('Save prescription template')}</Button>
+                <Button size="xs" variant="secondary" onClick={() => setShowRxTemplateManager(true)}>{t('Manage prescription templates')} ({prescriptionTemplates.length})</Button>
+              </>}
+              onEditPrescription={openDrugSearch}
+              onChangePrescriptionDrugItem={openDrugReplacement}
               onUpdatePrescriptionItem={(index, field, value) => setRxItems((current) => current.map((item, itemIndex) => itemIndex === index ? { ...item, [field]: value } : item))}
               onRemovePrescriptionItem={(index) => setRxItems((current) => current.filter((_, itemIndex) => itemIndex !== index))}
               onSavePrescription={() => savePrescription.mutate()}
@@ -461,7 +708,7 @@ export default function ConsultationPage() {
                 <Textarea label={t('Clinical Notes')} autoResize rows={3} placeholder={t('Clinical findings, examination...')} {...register('clinical_notes')} />
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-sm font-medium">{t('Ultrasound Report')}</span>
-                  <button type="button" onClick={() => setTemplateTarget('ultrasound_report')} className="text-xs text-primary-600 hover:text-primary-700 flex items-center gap-1"><Sparkles size={12} /> {t('Insert Template')}</button>
+                  {hasClinicalTemplates && <button type="button" onClick={() => setTemplateTarget('ultrasound_report')} className="text-xs text-primary-600 hover:text-primary-700 flex items-center gap-1"><Sparkles size={12} /> {t('Insert Template')}</button>}
                 </div>
                 <Textarea autoResize rows={3} placeholder={t('Ultrasound findings...')} {...register('ultrasound_report')} />
                 <Textarea label={t('Operative Notes')} autoResize rows={3} placeholder={t('Procedure notes...')} {...register('operative_notes')} />
@@ -479,14 +726,14 @@ export default function ConsultationPage() {
             <div>
               <div className="flex items-center justify-between mb-1">
                 <span className="text-sm font-medium text-slate-700 dark:text-slate-300">{t('Ultrasound Report')}</span>
-                <button type="button" onClick={() => setTemplateTarget('ultrasound_report')} className="text-xs text-primary-600 hover:text-primary-700 flex items-center gap-1"><Sparkles size={12} /> {t('Insert Template')}</button>
+                {hasClinicalTemplates && <button type="button" onClick={() => setTemplateTarget('ultrasound_report')} className="text-xs text-primary-600 hover:text-primary-700 flex items-center gap-1"><Sparkles size={12} /> {t('Insert Template')}</button>}
               </div>
               <Textarea autoResize rows={5} placeholder={t('Ultrasound findings...')} {...register('ultrasound_report')} />
             </div>
             <div>
               <div className="flex items-center justify-between mb-1">
                 <span className="text-sm font-medium text-slate-700 dark:text-slate-300">{t('Operative Notes')}</span>
-                <button type="button" onClick={() => setTemplateTarget('operative_notes')} className="text-xs text-primary-600 hover:text-primary-700 flex items-center gap-1"><Sparkles size={12} /> {t('Insert Template')}</button>
+                {hasClinicalTemplates && <button type="button" onClick={() => setTemplateTarget('operative_notes')} className="text-xs text-primary-600 hover:text-primary-700 flex items-center gap-1"><Sparkles size={12} /> {t('Insert Template')}</button>}
               </div>
               <Textarea autoResize rows={4} placeholder={t('Procedure notes...')} {...register('operative_notes')} />
             </div>
@@ -499,29 +746,33 @@ export default function ConsultationPage() {
       )}
 
       {/* Tab: e-Prescription */}
-      {activeTab === 'prescription' && !isProPrintClinic && (
+      {activeTab === 'prescription' && !hasStructuredPrescription && (
         <div className="space-y-4 animate-fade-in">
           <div className="flex items-center justify-between flex-wrap gap-2">
             <h2 className="font-semibold text-slate-900 dark:text-slate-100">{t('Prescription Builder')}</h2>
-            <div className="flex gap-2">
-              <Button size="sm" variant="outline" leftIcon={<Plus size={13} />} onClick={() => setShowDrugSearch(true)}>
-                {t('Add Drug')}
+            <div className="flex flex-wrap justify-end gap-2">
+              <Button size="sm" variant="outline" leftIcon={<Plus size={13} />} onClick={() => hasDrugCatalogue
+                ? openDrugSearch()
+                : setRxItems((current) => [...current, { drug_name: '', generic_name: '', dosage: '', frequency: '', duration: '', instructions: '', is_custom: true }])}>
+                {t(hasDrugCatalogue ? 'Add Drug' : 'Add Custom Medication')}
               </Button>
               <Button
                 size="sm"
                 leftIcon={<Save size={13} />}
                 loading={savePrescription.isPending}
-                disabled={rxItems.length === 0 || !consultation?.id}
+                disabled={rxItems.length === 0 || rxItems.some((item) => !String(item.drug_name || '').trim()) || !consultation?.id}
                 onClick={() => savePrescription.mutate()}
               >
-                {t('Save Rx')}
+                {t('Save Patient Rx')}
               </Button>
+              <Button size="sm" variant="outline" leftIcon={<Save size={13} />} disabled={!rxItems.length} onClick={() => { setEditingRxTemplateId(null); setRxTemplateName(''); setShowRxTemplateSave(true); }}>{t('Save prescription template')}</Button>
+              <Button size="sm" variant="secondary" onClick={() => setShowRxTemplateManager(true)}>{t('Manage prescription templates')} ({prescriptionTemplates.length})</Button>
               {rxItems.length > 0 && (
                 <Button size="sm" variant="secondary" leftIcon={<Printer size={13} />} onClick={() => triggerPrintWithItems(rxItems)}>
                   {t('Print Draft')}
                 </Button>
               )}
-              {isProPrintClinic && <Button size="sm" variant="outline" leftIcon={<Printer size={13} />} onClick={triggerObGynPrint}>{t('Print Prescription')}</Button>}
+              {hasStructuredPrescription && <Button size="sm" variant="outline" leftIcon={<Printer size={13} />} onClick={triggerObGynPrint}>{t('Print Prescription')}</Button>}
             </div>
           </div>
 
@@ -533,14 +784,7 @@ export default function ConsultationPage() {
                   <button
                     key={drug.id}
                     type="button"
-                    onClick={() => setRxItems(prev => [...prev, {
-                      drug_name: drug.trade_name_ar || drug.trade_name,
-                      generic_name: drug.generic_name,
-                      dosage: drug.default_dosage_ar || '',
-                      frequency: drug.default_frequency_ar || '',
-                      duration: drug.default_duration_ar || '',
-                      instructions: drug.default_instructions_ar || '',
-                    }])}
+                    onClick={() => openFavoriteDrug(drug)}
                     className="text-xs px-2.5 py-1 bg-primary-50 dark:bg-primary-900/30 text-primary-700 dark:text-primary-300 rounded-full hover:bg-primary-100 border border-primary-200 dark:border-primary-800 transition-colors"
                   >
                     + {drug.trade_name_ar || drug.trade_name}
@@ -552,7 +796,7 @@ export default function ConsultationPage() {
 
           {rxItems.length === 0 ? (
             <div className="text-center py-8 text-sm text-slate-400 border border-dashed border-slate-300 dark:border-slate-700 rounded-xl">
-              {t('No items in draft. Click "Add Drug" or a favorite above.')}
+              {t('Add a medication to begin the prescription.')}
             </div>
           ) : (
             <div className="space-y-2">
@@ -560,8 +804,9 @@ export default function ConsultationPage() {
                 <div key={idx} className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg p-3 flex gap-3 items-center">
                   <div className="flex-1 grid grid-cols-1 md:grid-cols-5 gap-2">
                     <div>
-                      <p className="text-xs font-semibold text-slate-800 dark:text-slate-200">{item.drug_name}</p>
+                      {item.is_custom ? <input className="w-full rounded border border-slate-200 bg-white px-2 py-1.5 text-xs dark:border-slate-600 dark:bg-slate-800" value={item.drug_name || ''} placeholder={t('Medication name')} onChange={e => setRxItems(prev => prev.map((it, i) => i === idx ? { ...it, drug_name: e.target.value } : it))} /> : <p className="text-xs font-semibold text-slate-800 dark:text-slate-200">{item.drug_name}</p>}
                       {item.generic_name && <p className="text-xs text-slate-400">{item.generic_name}</p>}
+                      {item.drug_id && <button type="button" className="mt-1 text-[10px] text-primary-700 underline dark:text-primary-300" onClick={() => openDrugReplacement(item, idx)}>{t('Show alternatives / change medicine')}</button>}
                       {!item.dosage && !item.frequency && !item.duration && <p className="mt-1 text-[10px] text-amber-700 dark:text-amber-300">{t('Enter the patient-specific regimen in Arabic.')}</p>}
                     </div>
                     <input
@@ -604,7 +849,7 @@ export default function ConsultationPage() {
           {/* Saved Prescriptions for this Consultation */}
           {consultation?.prescriptions?.length > 0 && (
             <div className="space-y-3 pt-4 border-t border-slate-200 dark:border-slate-700">
-              <h3 className="text-sm font-semibold text-slate-800 dark:text-slate-200">{t('Saved Prescriptions')}</h3>
+              <h3 className="text-sm font-semibold text-slate-800 dark:text-slate-200">{t('Prescription history')}</h3>
               {consultation.prescriptions.map((rx) => (
                 <div key={rx.id} className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700 p-4">
                   <div className="flex items-center justify-between mb-2">
@@ -629,7 +874,7 @@ export default function ConsultationPage() {
       <Modal isOpen={showReportModal} onClose={() => setShowReportModal(false)} title={t('Print Medical Report')} size="md">
         <div className="space-y-4">
           {printableReportTemplates.length === 0 ? (
-            <p className="rounded-lg bg-amber-50 p-3 text-sm text-amber-800 dark:bg-amber-950/20 dark:text-amber-200">{t('No printable report templates are available. Ask the lead doctor to add one in Clinical Templates.')}</p>
+            <p className="rounded-lg bg-amber-50 p-3 text-sm text-amber-800 dark:bg-amber-950/20 dark:text-amber-200">{t('No printable report templates are available. Ask the lead doctor to add one in Medical Reports.')}</p>
           ) : <>
             <Select
               label={t('Report Type')}
@@ -658,23 +903,24 @@ export default function ConsultationPage() {
           patient={visit}
           items={printableItems}
           doctor={visit.doctor_name || user?.full_name}
-          clinic={clinic}
+          clinic={clinicProfile}
           templateUrl={clinicProfile?.prescription_print_mode === 'clinic' ? prescriptionTemplateUrl : ''}
           templateLayout={parseLayout(clinicProfile?.prescription_template_layout_json)}
           date={dayjs(todayInClinic).format('DD MMM YYYY')}
           logoUrl={clinicLogoUrl}
-          visit={visit}
+          visit={consultationVisit}
           obgynData={obgynData}
+          previousObgynData={previousObgynData}
           pageSize={clinicProfile?.prescription_paper_size || 'A5'}
           t={t}
-          rtl={document.documentElement.dir === 'rtl'}
+          rtl={language === 'ar'}
         />
-        {isProPrintClinic && <ObGynPrescriptionPrint
+        {hasStructuredPrescription && <ObGynPrescriptionPrint
           ref={obGynPrintRef}
           patient={visit}
-          visit={visit}
+          visit={consultationVisit}
           data={obgynData}
-          previousReport={previousObgynReport}
+          previousData={previousObgynData}
           items={obgynPrintItems}
           clinic={clinicProfile}
           logoUrl={clinicLogoUrl}
@@ -682,7 +928,7 @@ export default function ConsultationPage() {
           date={dayjs(todayInClinic).format('DD/MM/YYYY')}
           pageSize={clinicProfile?.prescription_paper_size || 'A5'}
           t={t}
-          rtl={document.documentElement.dir === 'rtl'}
+          rtl={language === 'ar'}
         />}
       </div>
 
@@ -763,7 +1009,7 @@ export default function ConsultationPage() {
                   <AuthenticatedAttachment attachment={att} isPdf={isPdf} />
                   <div className="p-3 flex items-center justify-between gap-2">
                     <div className="min-w-0">
-                      <p className="text-xs font-medium text-slate-800 dark:text-slate-200 truncate">{att.original_filename}</p>
+                      <p className="text-xs font-medium text-slate-800 dark:text-slate-200 truncate" dir="auto">{displayAttachmentFilename(att.original_filename)}</p>
                       {att.notes && <p className="text-xs text-slate-400 truncate">{att.notes}</p>}
                     </div>
                     <button
@@ -782,38 +1028,84 @@ export default function ConsultationPage() {
       )}
 
       {/* Drug Search Modal */}
-      <Modal isOpen={showDrugSearch} onClose={() => { setShowDrugSearch(false); setDrugSearch(''); }} title={t('Add Drug')} size="lg">
+      <Modal isOpen={showDrugSearch && hasDrugCatalogue} onClose={closeDrugSearch} title={t(editingRxItemIndex == null ? 'Add Drug' : 'Choose replacement medicine')} size="lg">
         <div className="space-y-3">
           <Input placeholder={t('Search trade or generic name...')} value={drugSearch} onChange={e => setDrugSearch(e.target.value)} autoFocus />
-          <div className="max-h-80 overflow-y-auto space-y-1.5">
-            {(drugsData?.data || []).map(drug => (
+          <div className="max-h-64 overflow-y-auto space-y-1.5">
+            {drugSearchResults.map(drug => (
               <div
                 key={drug.id}
-                className="flex items-center justify-between p-3 bg-slate-50 dark:bg-slate-800 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-700 cursor-pointer"
-                onClick={() => {
-                  setRxItems(prev => [...prev, {
-                    drug_name: drug.trade_name_ar || drug.trade_name,
-                    generic_name: drug.generic_name,
-                    dosage: drug.default_dosage_ar || '',
-                    frequency: drug.default_frequency_ar || '',
-                    duration: drug.default_duration_ar || '',
-                    instructions: drug.default_instructions_ar || '',
-                  }]);
-                  setShowDrugSearch(false);
-                  setDrugSearch('');
-                }}
+                className={`flex items-center justify-between p-3 rounded-lg cursor-pointer border ${selectedDrug?.id === drug.id ? 'border-primary-400 bg-primary-50 dark:bg-primary-900/20' : 'border-transparent bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700'}`}
+                onClick={() => selectDrugForPrescription(drug)}
               >
                 <div>
                   <p className="text-sm font-medium text-slate-900 dark:text-slate-100">{drug.trade_name_ar || drug.trade_name}</p>
-                  <p className="text-xs text-slate-400">{drug.trade_name_ar ? `${drug.trade_name} · ` : ''}{drug.generic_name || ''} · {drug.strength || ''} · {drug.form || ''}</p>
+                  <p className="text-xs text-slate-400">{[drug.trade_name_ar ? drug.trade_name : '', drug.generic_name, drug.strength, drug.form, drug.search_alias_ar ? `${t('Arabic search alias')}: ${drug.search_alias_ar}` : ''].filter(Boolean).join(' · ')}</p>
+                  {Object.values(getArabicDrugRegimen(drug)).some(Boolean) && <p dir="rtl" className="mt-1 text-xs text-teal-700 dark:text-teal-300">{Object.values(getArabicDrugRegimen(drug)).filter(Boolean).join(' · ')}</p>}
                 </div>
                 <Badge variant="default" size="sm">{drug.category}</Badge>
               </div>
             ))}
-            {drugSearch.length > 0 && (!drugsData?.data || drugsData.data.length === 0) && (
-              <p className="text-center text-sm text-slate-400 py-4">{t('No drugs found for')} "{drugSearch}"</p>
+            {drugSearch.length > 0 && drugSearchResults.length === 0 && (
+              <p className="text-center text-sm text-slate-400 py-4">{t(editingRxItemIndex == null ? 'No drugs found for' : (rxItems[editingRxItemIndex]?.generic_name ? 'No other catalog medicine matches this active ingredient.' : 'This medicine has no recorded active ingredient, so verified alternatives cannot be listed.'))}{editingRxItemIndex == null ? ` "${drugSearch}"` : ''}</p>
             )}
           </div>
+          {selectedDrug && <div className="space-y-3 rounded-xl border border-teal-200 bg-teal-50/60 p-4 dark:border-teal-900 dark:bg-teal-950/20">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="font-semibold text-slate-900 dark:text-slate-100">{selectedDrug.trade_name_ar || selectedDrug.trade_name}</h3>
+                <p className="text-xs text-slate-500">{selectedDrug.generic_name || t('Generic name not entered')} · {selectedDrug.strength || '—'} · {selectedDrug.form || '—'}</p>
+              </div>
+              <Button size="sm" onClick={() => addDrugToDraft({ ...selectedDrug, ...drugRegimenDraft })}>{t('Add medicine')}</Button>
+            </div>
+          <p className="text-xs text-slate-600 dark:text-slate-300">{t('Medicine defaults are filled from the catalog in Arabic. Review and adjust them for this patient before prescribing.')}</p>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {[
+                ['default_dosage_ar', 'Dosage'], ['default_frequency_ar', 'Frequency'],
+                ['default_duration_ar', 'Duration'], ['default_instructions_ar', 'Use Instructions'],
+              ].map(([field, label]) => <Input key={field} label={t(label)} dir="rtl" value={drugRegimenDraft[field]} onChange={(event) => setDrugRegimenDraft((current) => ({ ...current, [field]: event.target.value }))} />)}
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <p className="text-xs font-semibold">{t('Alternative medicines')}</p>
+                <p className="text-[11px] text-slate-500">{t('Alternatives use the same active ingredient. Strength and form can differ; verify them before selecting.')}</p>
+              </div>
+              <Button size="xs" variant="outline" onClick={saveRegimenAndAddDrug}>{t('Save Arabic regimen for this clinic')}</Button>
+            </div>
+            {alternativesLoading ? <p className="text-xs text-slate-500">{t('Loading alternatives...')}</p> : drugAlternativesData?.data?.length ? (
+              <div className="flex flex-wrap gap-2">
+                {drugAlternativesData.data.map((alternative) => <button key={alternative.id} type="button" onClick={() => selectDrugForPrescription(alternative)} className={`rounded-lg border px-2.5 py-1.5 text-xs ${selectedDrug.id === alternative.id ? 'border-primary-400 bg-white text-primary-700' : 'border-slate-200 bg-white text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'}`}>
+                  {alternative.trade_name_ar || alternative.trade_name} · {alternative.strength || '—'} · {alternative.form || '—'}{alternative.search_alias_ar ? ` · ${t('Arabic search alias')}: ${alternative.search_alias_ar}` : ''}{Object.values(getArabicDrugRegimen(alternative)).some(Boolean) && <span dir="rtl" className="ms-1 text-slate-500">· {Object.values(getArabicDrugRegimen(alternative)).filter(Boolean).join('، ')}</span>}
+                </button>)}
+              </div>
+            ) : <p className="text-xs text-slate-500">{t('No other medicine with this active ingredient is registered in the clinic catalog yet. Add its trade name to the medicine database with the same generic name to list it here.')}</p>}
+          </div>}
+        </div>
+      </Modal>
+
+      <Modal isOpen={showRxTemplateSave} onClose={() => { setShowRxTemplateSave(false); setEditingRxTemplateId(null); }} title={t(editingRxTemplateId ? 'Edit prescription template' : 'Save prescription template')} size="md">
+        <div className="space-y-4">
+          <Input label={t('Prescription name')} dir="auto" required maxLength={120} value={rxTemplateName} onChange={(event) => setRxTemplateName(event.target.value)} placeholder={t('Example: Follow-up visit')} />
+          <p className="text-xs text-slate-500">{t('This saves the medicines and Arabic instructions for this clinic. Patient-specific fields can still be adjusted before saving the visit prescription.')}</p>
+          <div className="flex justify-end gap-2 border-t border-slate-200 pt-3 dark:border-slate-700">
+            <Button variant="secondary" onClick={() => { setShowRxTemplateSave(false); setEditingRxTemplateId(null); }}>{t('Cancel')}</Button>
+            <Button loading={saveRxTemplate.isPending} disabled={!rxTemplateName.trim() || !rxItems.length} onClick={submitReusablePrescription}>{t(editingRxTemplateId ? 'Update prescription template' : 'Save prescription template')}</Button>
+          </div>
+        </div>
+      </Modal>
+
+      <Modal isOpen={showRxTemplateManager} onClose={() => setShowRxTemplateManager(false)} title={t('Prescription templates')} size="lg">
+        <div className="space-y-3">
+          {!prescriptionTemplates.length ? <p className="py-8 text-center text-sm text-slate-500">{t('No prescription templates saved for this clinic yet.')}</p> : prescriptionTemplates.map((template) => <div key={template.id} className="rounded-xl border border-slate-200 p-3 dark:border-slate-700">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div><h3 className="font-semibold">{template.name}</h3><p className="text-xs text-slate-500">{(template.items || []).map((item) => item.drug_name).join(' · ')}</p></div>
+              <div className="flex flex-wrap gap-2">
+                <Button size="xs" onClick={() => openReusablePrescription(template)}>{t('Use')}</Button>
+                <Button size="xs" variant="outline" onClick={() => openTemplateForEditing(template)}>{t('Edit')}</Button>
+                <Button size="xs" variant="danger" loading={deleteRxTemplate.isPending} onClick={async () => { if (await confirm(t('Delete this prescription template?'))) deleteRxTemplate.mutate(template.id); }}>{t('Delete')}</Button>
+              </div>
+            </div>
+          </div>)}
         </div>
       </Modal>
 
@@ -846,7 +1138,7 @@ export default function ConsultationPage() {
 }
 
 function AuthenticatedAttachment({ attachment, isPdf }) {
-  const { t } = useLanguage();
+  const { t, language } = useLanguage();
   const [fileUrl, setFileUrl] = useState(null);
   const [failed, setFailed] = useState(false);
 
@@ -876,12 +1168,12 @@ function AuthenticatedAttachment({ attachment, isPdf }) {
     );
   }
   return fileUrl
-    ? <a href={fileUrl} target="_blank" rel="noreferrer" className="block h-40 bg-slate-100 dark:bg-slate-800 overflow-hidden"><img src={fileUrl} alt={attachment.original_filename} className="w-full h-full object-cover" /></a>
+    ? <a href={fileUrl} target="_blank" rel="noreferrer" className="block h-40 bg-slate-100 dark:bg-slate-800 overflow-hidden"><img src={fileUrl} alt={displayAttachmentFilename(attachment.original_filename)} className="w-full h-full object-cover" /></a>
     : <div className="h-40 flex items-center justify-center text-xs text-slate-400">{t('Loading image…')}</div>;
 }
 
 function EMRHistory({ patientId }) {
-  const { t } = useLanguage();
+  const { t, language } = useLanguage();
   const { data, isLoading } = useQuery({
     queryKey: ['patient', patientId, 'visits'],
     queryFn: () => api.patients.getVisitHistory(patientId),

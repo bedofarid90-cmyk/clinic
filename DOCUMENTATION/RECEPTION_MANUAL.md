@@ -42,11 +42,16 @@ You will see the login screen.
 
 ### 1.2 Logging In
 
-1. Enter your **Email address** in the first field
+1. Enter your **Username** in the first field (with optional clinic code if required)
 2. Enter your **Password** in the second field
 3. Click the **"Sign In"** button
 
-> **Tip:** If you forget your password, ask the clinic doctor or system administrator to reset it for you. There is no self-service password reset.
+> **v2.0 Role & Data Notes:**
+> - Role identifier: `receptionist`.
+> - Currency across financial reports and shift-end reconciliation is **EGP** (computed with exact integer minor-unit arithmetic).
+> - Patient **age / date of birth** is captured by the assistant doctor during initial examination, not at reception registration.
+> - Reception cannot view medical consultation notes, prescriptions, or ultrasound attachments. Refunds require selecting the original payment (`is_refund: true`) and cannot exceed the remaining refundable balance. Cancelled appointments cannot accept payments.
+> - If you forget your password, ask the clinic's main doctor to reset it for you. There is no self-service password reset.
 
 ### 1.3 Logging Out
 

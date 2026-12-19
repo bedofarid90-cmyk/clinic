@@ -3,14 +3,15 @@
  * @description Textarea component with label, error, and react-hook-form compatible ref merging + auto-resize.
  */
 
-import React, { forwardRef, useEffect, useRef, useCallback } from 'react';
+import React, { forwardRef, useEffect, useRef, useCallback, useId } from 'react';
 import { cn } from '../../utils/cn';
 
 export const Textarea = forwardRef(function Textarea(
   { label, error, required, hint, autoResize = false, className, id, rows = 3, ...props },
   ref
 ) {
-  const textareaId = id || label?.toLowerCase().replace(/\s+/g, '-');
+  const generatedId = useId();
+  const textareaId = id || generatedId;
   const internalRef = useRef(null);
 
   const mergedRef = useCallback(
@@ -39,7 +40,7 @@ export const Textarea = forwardRef(function Textarea(
     <div className="w-full">
       {label && (
         <label htmlFor={textareaId} className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">
-          {label}{required && <span className="text-red-500 ml-0.5">*</span>}
+          {label}{required && <span className="text-red-500 ms-0.5">*</span>}
         </label>
       )}
       <textarea

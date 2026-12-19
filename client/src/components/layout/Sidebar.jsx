@@ -24,17 +24,20 @@ const NAV_CONFIG = {
     { path: '/reception/appointments', label: 'Appointments',  icon: Calendar, feature: 'appointments' },
     { path: '/reception/queue',        label: "Today's Queue", icon: ClipboardList, feature: 'appointments' },
     { path: '/reception/financial',    label: 'Financial',     icon: DollarSign, feature: 'financial' },
+    { path: '/reception/activity',     label: 'My Activity History', icon: Activity },
   ],
   assistant_doctor: [
     { path: '/assistant/queue',    label: 'Today & Waiting List', icon: ClipboardList },
     { path: '/assistant/patients', label: 'Patients',     icon: Users, feature: 'patients' },
+    { path: '/assistant/activity', label: 'My Activity History', icon: Activity },
   ],
   main_doctor: [
     { path: '/doctor/queue',     label: 'Today & Waiting List', icon: ClipboardList },
     { path: '/doctor/patients',  label: 'Patient Records', icon: Users, feature: 'patients' },
     { path: '/doctor/drugs',     label: 'Drug Database',   icon: Pill, feature: 'drugs' },
-    { path: '/doctor/templates', label: 'Templates',       icon: FileText, feature: 'templates' },
-    { path: '/doctor/reports',   label: 'Reports',         icon: Activity, feature: 'financial' },
+    { path: '/doctor/templates', label: 'Medical Reports', icon: FileText, feature: 'templates' },
+    { path: '/doctor/reports',   label: 'Accounts',        icon: Activity, feature: 'financial' },
+    { path: '/doctor/activity',  label: 'My Activity History', icon: ClipboardList },
     { path: '/doctor/settings',  label: 'Clinic Settings', icon: Settings, ownerOnly: true },
     { path: '/doctor/billing',   label: 'Billing & Plan',  icon: CreditCard, feature: 'billing', ownerOnly: true },
   ],
@@ -47,10 +50,11 @@ const ROLE_LABELS = {
   main_doctor:      'Main Doctor',
 };
 
-export function Sidebar({ isDark, onToggleDark }) {
+export function Sidebar({ isDark, onToggleDark, onNavigate }) {
   const [collapsed, setCollapsed] = useState(false);
   const { user, clinic, logout } = useAuthStore();
-  const { t } = useLanguage();
+  const { t, language } = useLanguage();
+  const isRTL = language === 'ar';
   const navigate = useNavigate();
 
   const enabledFeatures = clinic?.enabled_features || [];
@@ -58,9 +62,10 @@ export function Sidebar({ isDark, onToggleDark }) {
     (!item.feature || enabledFeatures.includes(item.feature)) && (!item.ownerOnly || user?.is_owner),
   );
 
-  const handleLogout = () => {
-    logout();
-    navigate('/login');
+  const handleLogout = async () => {
+    onNavigate?.();
+    await logout();
+    navigate('/login', { replace: true });
   };
 
   return (
@@ -97,6 +102,7 @@ export function Sidebar({ isDark, onToggleDark }) {
               key={item.path}
               to={item.path}
               end={item.path === '/admin'}
+              onClick={() => onNavigate?.()}
               title={collapsed ? t(item.label) : undefined}
               className={({ isActive }) =>
                 cn(
@@ -150,10 +156,16 @@ export function Sidebar({ isDark, onToggleDark }) {
 
       <button
         onClick={() => setCollapsed(!collapsed)}
-        className="absolute -right-3 top-1/2 -translate-y-1/2 w-6 h-6 bg-slate-700 hover:bg-slate-600 rounded-full flex items-center justify-center text-slate-400 hover:text-white transition-colors shadow z-10"
+        className={cn(
+          'hidden md:flex absolute top-1/2 -translate-y-1/2 w-6 h-6 bg-slate-700 hover:bg-slate-600 rounded-full items-center justify-center text-slate-400 hover:text-white transition-colors shadow z-10',
+          isRTL ? '-left-3' : '-right-3',
+        )}
         title={t(collapsed ? 'Expand sidebar' : 'Collapse sidebar')}
+        aria-label={t(collapsed ? 'Expand sidebar' : 'Collapse sidebar')}
       >
-        {collapsed ? <ChevronRight size={12} /> : <ChevronLeft size={12} />}
+        {collapsed
+          ? (isRTL ? <ChevronLeft size={12} /> : <ChevronRight size={12} />)
+          : (isRTL ? <ChevronRight size={12} /> : <ChevronLeft size={12} />)}
       </button>
     </aside>
   );

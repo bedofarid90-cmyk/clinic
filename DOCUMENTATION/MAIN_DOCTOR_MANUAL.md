@@ -14,8 +14,16 @@ Welcome to the **Main Doctor Module** — your complete Electronic Medical Recor
 
 **Login:**
 - URL: `http://[server-ip]:3000`
-- Username: `doctor` (or your assigned username)
-- After login → automatically directed to **My Patient Queue**
+- Username: your assigned username (optional clinic code if needed)
+- Role: `main_doctor`
+- After login → automatically directed to **My Patient Queue** (`/doctor/queue`)
+
+> **Latest v2.0 Features:**
+> - **Clinic Settings:** Located at **`/doctor/settings`** (fees, branding, staff management, assistant lab tests, initial-exam visibility, delete allow-list, and print layout editor).
+> - **Initial Examination Notes:** Any notes/comments entered by the assistant doctor (`triage_notes`) appear directly in the consultation header and on printed prescriptions.
+> - **Prescription Printing & Fonts:** Choose between System Rx, Structured OB/GYN Rx, or Custom Clinic Background Design (`IBM Plex Sans` + `Cairo` fonts). Fetus sex prints as a **symbol only** (`♂` / `♀` / `♂ ♀`). Custom clinic templates support positioning **`previous_ultrasound`** (Previous Ultrasound Report) alongside current ultrasound and all other fields.
+> - **Fast Drug Search:** Instant Arabic & English prefix search (`FTS5`) across `22,757+` Egyptian catalog medicines + starter & custom clinic drugs, with alternatives and clinic Arabic regimens.
+> - **Patient Records (`/doctor/history`):** Full RTL timeline with printable prescriptions, medical reports, and OB/GYN follow-up sheets.
 
 ---
 

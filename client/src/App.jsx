@@ -5,6 +5,7 @@
 import React, { useEffect } from 'react';
 import { Routes, Route, Navigate, useNavigate, useLocation } from 'react-router-dom';
 import { useAuthStore } from '@/store/authStore';
+import { getCookiePreference } from '@/utils/cookiePreferences';
 
 /* ── Public Pages ──────────────────────────────────────────────────────────── */
 import LandingPage from '@/pages/LandingPage';
@@ -43,6 +44,7 @@ const BillingPage           = React.lazy(() => import('@/pages/doctor/BillingPag
 
 /* ── Super Admin pages ─────────────────────────────────────────────────────── */
 const SuperAdminDashboard   = React.lazy(() => import('@/pages/admin/SuperAdminDashboard'));
+const ActivityHistory       = React.lazy(() => import('@/pages/ActivityHistory'));
 
 const ROLE_HOME = {
   super_admin:      '/admin',
@@ -63,8 +65,9 @@ function PageSpinner() {
 }
 
 function ProtectedRoute({ allowedRole, children }) {
-  const { isAuthenticated, user, clinic } = useAuthStore();
+  const { isAuthenticated, isLoading, user, clinic } = useAuthStore();
   const location = useLocation();
+  if (isLoading) return <PageSpinner />;
   if (!isAuthenticated) return <Navigate to="/login" replace />;
 
   if ((location.pathname === '/doctor/settings' || location.pathname === '/doctor/billing') && !user?.is_owner) {
@@ -87,7 +90,7 @@ function featureForPath(path) {
   const routes = [
     ['/reception/patients', 'patients'], ['/reception/appointments', 'appointments'], ['/reception/queue', 'appointments'], ['/reception/financial', 'financial'], ['/reception/shift-end', 'financial'],
     ['/assistant/patients', 'patients'], ['/assistant/triage', 'triage'],
-    ['/doctor/consultation', 'consultations'], ['/doctor/prescription', 'prescriptions'], ['/doctor/triage', 'triage'], ['/doctor/history', 'patients'], ['/doctor/patients', 'patients'], ['/doctor/drugs', 'drugs'], ['/doctor/templates', 'templates'], ['/doctor/reports', 'financial'], ['/doctor/billing', 'billing'],
+    ['/doctor/consultation', 'consultations'], ['/doctor/prescription', 'prescriptions'], ['/doctor/history', 'patients'], ['/doctor/patients', 'patients'], ['/doctor/drugs', 'drugs'], ['/doctor/templates', 'templates'], ['/doctor/reports', 'financial'], ['/doctor/billing', 'billing'],
   ];
   return routes.find(([prefix]) => path === prefix || path.startsWith(`${prefix}/`))?.[1] || null;
 }
@@ -103,8 +106,53 @@ function FeatureDisabledPage() {
   );
 }
 
+class AppErrorBoundary extends React.Component {
+  state = { hasError: false };
+
+  static getDerivedStateFromError() {
+    return { hasError: true };
+  }
+
+  componentDidCatch(error, errorInfo) {
+    if (import.meta.env.DEV) {
+      console.error('[AppErrorBoundary] Uncaught render error:', error, errorInfo?.componentStack);
+    }
+  }
+
+  render() {
+    if (!this.state.hasError) return this.props.children;
+    const isArabic = typeof document !== 'undefined' && document.documentElement.dir === 'rtl';
+    return (
+      <main
+        role="alert"
+        dir={isArabic ? 'rtl' : 'ltr'}
+        className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950 p-6"
+      >
+        <div className="max-w-md w-full rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-6 text-center shadow-sm">
+          <h1 className="text-lg font-bold text-slate-900 dark:text-slate-100">
+            {isArabic ? 'حدث خطأ غير متوقع' : 'Something went wrong'}
+          </h1>
+          <p className="mt-2 text-sm text-slate-600 dark:text-slate-300">
+            {isArabic
+              ? 'تعذر عرض الصفحة الحالية. أعد تحميل الصفحة للمتابعة.'
+              : 'The current screen could not be displayed. Reload the page to continue.'}
+          </p>
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="mt-5 rounded-lg bg-primary-600 px-5 py-2 text-sm font-semibold text-white hover:bg-primary-700"
+          >
+            {isArabic ? 'إعادة تحميل الصفحة' : 'Reload page'}
+          </button>
+        </div>
+      </main>
+    );
+  }
+}
+
 function HomeGate() {
-  const { isAuthenticated, user } = useAuthStore();
+  const { isAuthenticated, isLoading, user } = useAuthStore();
+  if (isLoading) return <PageSpinner />;
   if (isAuthenticated && user?.role) {
     return <Navigate to={ROLE_HOME[user.role] ?? '/login'} replace />;
   }
@@ -129,7 +177,7 @@ function NotFoundPage() {
 
 function DarkModeInit() {
   useEffect(() => {
-    const stored = localStorage.getItem('clinic-theme') || localStorage.getItem('theme');
+    const stored = getCookiePreference('clinic-theme');
     const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
     if (stored === 'dark' || (!stored && prefersDark)) {
       document.documentElement.classList.add('dark');
@@ -141,12 +189,18 @@ function DarkModeInit() {
 }
 
 export default function App() {
-  const restoreSession = useAuthStore((s) => s.restoreSession);
   const refreshSession = useAuthStore((s) => s.refreshSession);
-  useEffect(() => { restoreSession(); refreshSession(); }, [restoreSession, refreshSession]);
+  useEffect(() => {
+    refreshSession();
+    const handleExpiredSession = () => {
+      useAuthStore.setState({ user: null, clinic: null, isAuthenticated: false, isLoading: false });
+    };
+    window.addEventListener('clinic:session-expired', handleExpiredSession);
+    return () => window.removeEventListener('clinic:session-expired', handleExpiredSession);
+  }, [refreshSession]);
 
   return (
-    <>
+    <AppErrorBoundary>
       <DarkModeInit />
       <React.Suspense fallback={<PageSpinner />}>
         <Routes>
@@ -182,8 +236,10 @@ export default function App() {
             <Route path="patients/new" element={<React.Suspense fallback={<PageSpinner />}><ReceptionPatients /></React.Suspense>} />
             <Route path="appointments" element={<React.Suspense fallback={<PageSpinner />}><ReceptionAppointments /></React.Suspense>} />
             <Route path="queue"     element={<React.Suspense fallback={<PageSpinner />}><ReceptionQueue /></React.Suspense>} />
+            <Route path="initial-exam/:visitId" element={<React.Suspense fallback={<PageSpinner />}><AssistantTriage mode="reception" /></React.Suspense>} />
             <Route path="financial" element={<React.Suspense fallback={<PageSpinner />}><ReceptionFinancial /></React.Suspense>} />
             <Route path="shift-end" element={<React.Suspense fallback={<PageSpinner />}><ReceptionFinancial /></React.Suspense>} />
+            <Route path="activity" element={<React.Suspense fallback={<PageSpinner />}><ActivityHistory /></React.Suspense>} />
           </Route>
 
           {/* Assistant Doctor */}
@@ -199,6 +255,7 @@ export default function App() {
             <Route path="triage"   element={<React.Suspense fallback={<PageSpinner />}><AssistantTriage /></React.Suspense>} />
             <Route path="queue"    element={<React.Suspense fallback={<PageSpinner />}><AssistantQueue /></React.Suspense>} />
             <Route path="patients" element={<React.Suspense fallback={<PageSpinner />}><AssistantPatients /></React.Suspense>} />
+            <Route path="activity" element={<React.Suspense fallback={<PageSpinner />}><ActivityHistory /></React.Suspense>} />
           </Route>
 
           {/* Main Doctor */}
@@ -212,7 +269,7 @@ export default function App() {
           >
             <Route index                         element={<React.Suspense fallback={<PageSpinner />}><DoctorDashboard /></React.Suspense>} />
             <Route path="queue"                  element={<React.Suspense fallback={<PageSpinner />}><DoctorQueue /></React.Suspense>} />
-            <Route path="triage/:visitId"        element={<React.Suspense fallback={<PageSpinner />}><AssistantTriage /></React.Suspense>} />
+            <Route path="triage/:visitId"        element={<Navigate to="/doctor/queue" replace />} />
             <Route path="consultation/:visitId"  element={<React.Suspense fallback={<PageSpinner />}><DoctorConsultation /></React.Suspense>} />
             <Route path="history"                element={<React.Suspense fallback={<PageSpinner />}><DoctorHistory /></React.Suspense>} />
             <Route path="patients"               element={<React.Suspense fallback={<PageSpinner />}><DoctorHistory /></React.Suspense>} />
@@ -221,12 +278,13 @@ export default function App() {
             <Route path="reports"                element={<React.Suspense fallback={<PageSpinner />}><DoctorReports /></React.Suspense>} />
             <Route path="settings"               element={<React.Suspense fallback={<PageSpinner />}><ClinicSettings /></React.Suspense>} />
             <Route path="billing"                element={<React.Suspense fallback={<PageSpinner />}><BillingPage /></React.Suspense>} />
+            <Route path="activity"               element={<React.Suspense fallback={<PageSpinner />}><ActivityHistory /></React.Suspense>} />
             <Route path="prescription/:visitId"  element={<React.Suspense fallback={<PageSpinner />}><DoctorPrescription /></React.Suspense>} />
           </Route>
 
           <Route path="*" element={<NotFoundPage />} />
         </Routes>
       </React.Suspense>
-    </>
+    </AppErrorBoundary>
   );
 }

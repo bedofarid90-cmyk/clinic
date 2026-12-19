@@ -11,7 +11,7 @@ const { body, validationResult } = require('express-validator');
 const { getDb } = require('../database/db');
 const { auditLog, authenticateToken, requireRole } = require('../middleware/auth');
 const { createRateLimit } = require('../middleware/rateLimit');
-const { parseFeatures } = require('../utils/clinicFeatures');
+const { CLINIC_CORE_FEATURES, parseFeatures } = require('../utils/clinicFeatures');
 
 const router = express.Router();
 const registrationRateLimit = createRateLimit({ windowMs: 60 * 60 * 1000, max: 30, message: 'Too many clinic provisioning requests. Try again later.' });
@@ -54,7 +54,7 @@ router.get('/plans', (req, res, next) => {
  */
 router.post('/register', authenticateToken, requireRole('super_admin'), registrationRateLimit, [
   body('clinic_name').trim().isLength({ min: 2 }).withMessage('Clinic name must be at least 2 characters.'),
-  body('plan_id').isIn(['starter', 'pro', 'enterprise']).withMessage('Select a valid clinic plan.'),
+  body('plan_id').trim().notEmpty().withMessage('Select a valid clinic plan.'),
   body('owner_name').trim().isLength({ min: 2 }).withMessage('Doctor/Owner full name is required.'),
   body('email').isEmail().normalizeEmail().withMessage('Valid email address is required.'),
   body('username').trim().isLength({ min: 3 }).matches(/^[a-zA-Z0-9._-]+$/).withMessage('Username must be at least 3 alphanumeric characters.'),
@@ -111,8 +111,8 @@ router.post('/register', authenticateToken, requireRole('super_admin'), registra
           name, slug, owner_name, email, phone, address, specialty,
           prescription_header, prescription_footer,
           plan_id, subscription_status, trial_ends_at, current_period_end,
-          max_users, max_patients, max_storage_mb
-        ) VALUES (?, ?, ?, ?, ?, ?, 'Obstetrics & Gynecology', ?, ?, ?, 'active', NULL, ?, ?, ?, ?)
+          max_users, max_patients, max_storage_mb, enabled_features_json
+        ) VALUES (?, ?, ?, ?, ?, ?, 'Obstetrics & Gynecology', ?, ?, ?, 'active', NULL, ?, ?, ?, ?, ?)
       `).run(
         clinic_name.trim(),
         slug,
@@ -127,6 +127,7 @@ router.post('/register', authenticateToken, requireRole('super_admin'), registra
         plan.max_users,
         plan.max_patients,
         plan.max_storage_mb,
+        JSON.stringify(CLINIC_CORE_FEATURES),
       );
 
       const newClinicId = clinicRes.lastInsertRowid;
@@ -161,11 +162,11 @@ router.post('/register', authenticateToken, requireRole('super_admin'), registra
 
     auditLog({
       clinicId,
-      userId,
+      userId: req.user.id,
       action: 'SAAS_CLINIC_REGISTERED',
       entityType: 'clinics',
       entityId: clinicId,
-      details: JSON.stringify({ slug, plan_id: plan.id, payment_amount: plan.price_monthly, payment_method: 'offline_admin_confirmed' }),
+      details: JSON.stringify({ slug, plan_id: plan.id, owner_user_id: userId, payment_amount: plan.price_monthly, payment_method: 'offline_admin_confirmed' }),
       ipAddress: req.ip,
     });
 

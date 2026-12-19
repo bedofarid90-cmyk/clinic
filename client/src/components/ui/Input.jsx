@@ -3,7 +3,7 @@
  * @description Accessible Input with label, required indicator, and error state.
  */
 
-import React, { forwardRef } from 'react';
+import React, { forwardRef, useId } from 'react';
 import { cn } from '../../utils/cn';
 
 /**
@@ -12,14 +12,15 @@ import { cn } from '../../utils/cn';
  * @param {string} [props.error] - Error message
  * @param {boolean} [props.required]
  * @param {string} [props.hint] - Helper text below input
- * @param {React.ReactNode} [props.leftAddon] - Icon/element inside left of input
- * @param {React.ReactNode} [props.rightAddon] - Icon/element inside right of input
+ * @param {React.ReactNode} [props.leftAddon] - Icon/element inside start of input
+ * @param {React.ReactNode} [props.rightAddon] - Icon/element inside end of input
  */
 export const Input = forwardRef(function Input(
   { label, error, required, hint, leftAddon, rightAddon, className, id, ...props },
   ref
 ) {
-  const inputId = id || label?.toLowerCase().replace(/\s+/g, '-');
+  const generatedId = useId();
+  const inputId = id || generatedId;
 
   return (
     <div className="w-full">
@@ -29,12 +30,12 @@ export const Input = forwardRef(function Input(
           className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1"
         >
           {label}
-          {required && <span className="text-red-500 ml-0.5">*</span>}
+          {required && <span className="text-red-500 ms-0.5">*</span>}
         </label>
       )}
       <div className="relative">
         {leftAddon && (
-          <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-slate-400">
+          <div className="absolute inset-y-0 start-0 ps-3 flex items-center pointer-events-none text-slate-400">
             {leftAddon}
           </div>
         )}
@@ -50,15 +51,15 @@ export const Input = forwardRef(function Input(
             error
               ? 'border-red-400 focus:ring-red-400 focus:border-red-400'
               : 'border-slate-300 dark:border-slate-600',
-            leftAddon ? 'pl-9' : 'pl-3',
-            rightAddon ? 'pr-9' : 'pr-3',
+            leftAddon ? 'ps-9' : 'ps-3',
+            rightAddon ? 'pe-9' : 'pe-3',
             'py-2',
             className,
           )}
           {...props}
         />
         {rightAddon && (
-          <div className="absolute inset-y-0 right-0 pr-3 flex items-center pointer-events-none text-slate-400">
+          <div className="absolute inset-y-0 end-0 pe-3 flex items-center pointer-events-none text-slate-400">
             {rightAddon}
           </div>
         )}

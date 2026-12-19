@@ -34,14 +34,13 @@ const MedicalReportPrint = forwardRef(function MedicalReportPrint(
       <h2 style={{ margin: '26px 0 18px', textAlign: 'center', fontSize: '17pt' }}>{title}</h2>
       <section style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '4px 18px', padding: '10px 12px', border: '1px solid #d7e1e5', borderRadius: 5, fontSize: '10pt' }}>
         <span><strong>اسم المريضة:</strong> {patient?.full_name || '—'}</span>
-        <span><strong>رقم الملف:</strong> {patient?.patient_code || '—'}</span>
         <span><strong>العمر:</strong> {patient?.age ?? '—'}</span>
         <span><strong>تاريخ التقرير:</strong> {date || '—'}</span>
       </section>
 
-      <main style={{ minHeight: pageSize === 'A4' ? 360 : 190, padding: '24px 4px', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+      <div style={{ minHeight: pageSize === 'A4' ? 360 : 190, padding: '24px 4px', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
         {content}
-      </main>
+      </div>
 
       <footer style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'end', gap: 20, marginTop: 24, paddingTop: 12, borderTop: '1px solid #94a3b8', fontSize: '10pt' }}>
         <span>توقيع وختم الطبيب</span>

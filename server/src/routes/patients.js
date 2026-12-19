@@ -8,6 +8,8 @@
  */
 
 const express = require('express');
+const fs = require('fs');
+const path = require('path');
 const { getDb } = require('../database/db');
 const { generatePatientCode } = require('../database/schema');
 const {
@@ -21,10 +23,51 @@ const {
 } = require('../middleware/auth');
 const { createValidationError, createNotFoundError } = require('../middleware/errorHandler');
 const { clinicDate } = require('../utils/clinicTime');
+const { canonicalAssistantLabName, normalizeAssistantLabMap } = require('../utils/assistantLabTests');
+const { resolveUploadPaths, resolveSafePath } = require('../utils/uploadPaths');
+const { attachPrescriptionItems } = require('../utils/prescriptionItems');
 
 const router = express.Router();
 
 router.use(authenticateToken, requireTenant, requireClinicFeature('patients'));
+
+function parsePositiveIntId(raw) {
+  if (typeof raw !== 'string' && typeof raw !== 'number') return null;
+  const text = String(raw);
+  if (!/^\d+$/.test(text)) return null;
+  const num = Number(text);
+  return Number.isSafeInteger(num) && num > 0 ? num : null;
+}
+
+function sanitizePatientForRole(patientRow, role, { stripCode = true } = {}) {
+  if (!patientRow) return patientRow;
+  const patient = { ...patientRow };
+  if (stripCode) delete patient.patient_code;
+  delete patient.blood_type; // Legacy column; blood group is recorded only as an initial-examination lab result.
+  if (role !== 'main_doctor') delete patient.national_id;
+  if (role === 'assistant_doctor') {
+    delete patient.emergency_contact_name;
+    delete patient.emergency_contact_phone;
+    delete patient.secondary_phone;
+  }
+  return patient;
+}
+
+function requirePatientDeleteAccess(req, res, next) {
+  if (req.user?.role === 'main_doctor') return next();
+  if (!['assistant_doctor', 'receptionist'].includes(req.user?.role)) {
+    return res.status(403).json({ success: false, message: 'Your account is not allowed to delete patient records.' });
+  }
+  try {
+    const clinic = getDb().prepare('SELECT patient_delete_user_ids_json FROM clinics WHERE id = ?').get(req.clinicId);
+    let allowedIds = [];
+    try { allowedIds = JSON.parse(clinic?.patient_delete_user_ids_json || '[]'); } catch { allowedIds = []; }
+    if (!Array.isArray(allowedIds) || !allowedIds.map(Number).includes(Number(req.user.id))) {
+      return res.status(403).json({ success: false, message: 'Your account is not allowed to delete patient records.' });
+    }
+    return next();
+  } catch (err) { return next(err); }
+}
 
 /**
  * Validates and sanitizes patient input fields.
@@ -34,30 +77,21 @@ function validatePatientInput(body, isUpdate = false, todayDate = new Date().toI
   const data = {};
 
   if (!isUpdate || body.full_name !== undefined) {
-    if (!body.full_name || typeof body.full_name !== 'string' || body.full_name.trim().length < 2) {
-      errors.push('full_name is required and must be at least 2 characters.');
+    if (!body.full_name || typeof body.full_name !== 'string' || body.full_name.trim().length < 2 || body.full_name.trim().length > 200) {
+      errors.push('full_name is required and must be between 2 and 200 characters.');
     } else {
       data.full_name = body.full_name.trim();
     }
   }
 
   if (!isUpdate || body.phone !== undefined) {
-    if (!body.phone || typeof body.phone !== 'string' || !body.phone.trim()) {
-      errors.push('phone is required.');
+    if (body.phone == null || body.phone === '') {
+      data.phone = '';
+    } else if (typeof body.phone !== 'string' || body.phone.trim().length > 50) {
+      errors.push('phone must be text up to 50 characters when provided.');
     } else {
       data.phone = body.phone.trim();
     }
-  }
-
-  const VALID_BLOOD_TYPES = ['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-'];
-  if (body.blood_type !== undefined && body.blood_type !== null && body.blood_type !== '') {
-    if (!VALID_BLOOD_TYPES.includes(body.blood_type)) {
-      errors.push(`blood_type must be one of: ${VALID_BLOOD_TYPES.join(', ')}`);
-    } else {
-      data.blood_type = body.blood_type;
-    }
-  } else if (body.blood_type === null || body.blood_type === '') {
-    data.blood_type = null;
   }
 
   if (body.age !== undefined && body.age !== null && body.age !== '') {
@@ -68,13 +102,30 @@ function validatePatientInput(body, isUpdate = false, todayDate = new Date().toI
     data.age = null;
   }
 
-  const optionals = [
-    'date_of_birth', 'secondary_phone', 'address', 'national_id',
-    'emergency_contact_name', 'emergency_contact_phone',
-  ];
-  for (const field of optionals) {
-    if (body[field] !== undefined) {
-      data[field] = body[field] === '' ? null : body[field];
+  const optionalMaxLengths = {
+    secondary_phone: 50,
+    address: 500,
+    national_id: 50,
+    emergency_contact_name: 200,
+    emergency_contact_phone: 50,
+  };
+  for (const [field, maxLen] of Object.entries(optionalMaxLengths)) {
+    if (body[field] === undefined) continue;
+    if (body[field] === null || body[field] === '') {
+      data[field] = null;
+    } else if (typeof body[field] !== 'string' || body[field].trim().length > maxLen) {
+      errors.push(`${field} must be text up to ${maxLen} characters.`);
+    } else {
+      data[field] = body[field].trim() || null;
+    }
+  }
+  if (body.date_of_birth !== undefined) {
+    if (body.date_of_birth === null || body.date_of_birth === '') {
+      data.date_of_birth = null;
+    } else if (typeof body.date_of_birth === 'string') {
+      data.date_of_birth = body.date_of_birth;
+    } else {
+      errors.push('Date of birth must be a valid ISO date string.');
     }
   }
 
@@ -100,7 +151,8 @@ function validatePatientInput(body, isUpdate = false, todayDate = new Date().toI
 router.get('/', requireRole('receptionist', 'assistant_doctor', 'main_doctor'), (req, res, next) => {
   try {
     const db = getDb();
-    const search = req.query.search ? `%${req.query.search.trim()}%` : null;
+    const rawSearch = typeof req.query.search === 'string' ? req.query.search.trim().slice(0, 100) : '';
+    const search = rawSearch ? `%${rawSearch}%` : null;
     const page   = Math.max(1, parseInt(req.query.page, 10) || 1);
     const limit  = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 20));
     const offset = (page - 1) * limit;
@@ -117,7 +169,7 @@ router.get('/', requireRole('receptionist', 'assistant_doctor', 'main_doctor'), 
 
     const patients = db.prepare(`
        SELECT id, patient_code, full_name, date_of_birth, age, phone, secondary_phone,
-             blood_type, created_at, updated_at
+             created_at, updated_at
       FROM patients ${whereClause}
       ORDER BY created_at DESC
       LIMIT ? OFFSET ?
@@ -145,20 +197,16 @@ router.get('/', requireRole('receptionist', 'assistant_doctor', 'main_doctor'), 
 // ---------------------------------------------------------------------------
 router.get('/:id', requireRole('receptionist', 'assistant_doctor', 'main_doctor'), (req, res, next) => {
   try {
+    const patientId = parsePositiveIntId(req.params.id);
+    if (!patientId) return next(createValidationError('Invalid patient ID.'));
     const db = getDb();
     const patientRow = db.prepare(
       `SELECT * FROM patients WHERE id = ? AND clinic_id = ?`
-    ).get(req.params.id, req.clinicId);
+    ).get(patientId, req.clinicId);
 
-    if (!patientRow) return next(createNotFoundError(`Patient #${req.params.id} not found.`));
+    if (!patientRow) return next(createNotFoundError(`Patient #${patientId} not found.`));
 
-    const patient = { ...patientRow };
-    if (req.user.role !== 'main_doctor') delete patient.national_id;
-    if (req.user.role === 'assistant_doctor') {
-      delete patient.emergency_contact_name;
-      delete patient.emergency_contact_phone;
-      delete patient.secondary_phone;
-    }
+    const patient = sanitizePatientForRole(patientRow, req.user.role, { stripCode: true });
 
     const recentAppointments = db.prepare(`
       SELECT id, visit_type, appointment_date, appointment_time, status
@@ -180,45 +228,54 @@ router.get('/:id', requireRole('receptionist', 'assistant_doctor', 'main_doctor'
 // ---------------------------------------------------------------------------
 router.post('/', requireRole('receptionist', 'main_doctor'), requireActiveSubscription, checkPlanLimit('patients'), (req, res, next) => {
   try {
+    if (Object.hasOwn(req.body, 'age') || Object.hasOwn(req.body, 'date_of_birth')) {
+      return res.status(400).json({ success: false, message: 'Age and date of birth are recorded by the assistant doctor during the initial examination.' });
+    }
+    if (req.user.role !== 'main_doctor' && Object.hasOwn(req.body, 'national_id')) {
+      return res.status(403).json({ status: 'error', message: 'Only the lead doctor can record national ID.' });
+    }
     const { valid, errors, data } = validatePatientInput(req.body, false, clinicDate(getDb(), req.clinicId));
     if (!valid) return next(createValidationError(errors.join(' | ')));
 
     const db = getDb();
-    const code = generatePatientCode(db, req.clinicId);
-
-    const result = db.prepare(`
+    const createPatient = db.transaction(() => {
+      const code = generatePatientCode(db, req.clinicId);
+      const result = db.prepare(`
       INSERT INTO patients (
         clinic_id, patient_code, full_name, date_of_birth, age, phone, secondary_phone,
-        address, national_id, emergency_contact_name, emergency_contact_phone, blood_type
+        address, national_id, emergency_contact_name, emergency_contact_phone
       )
       VALUES (
         @clinic_id, @patient_code, @full_name, @date_of_birth, @age, @phone, @secondary_phone,
-        @address, @national_id, @emergency_contact_name, @emergency_contact_phone, @blood_type
+        @address, @national_id, @emergency_contact_name, @emergency_contact_phone
       )
-    `).run({
-      clinic_id:               req.clinicId,
-      patient_code:            code,
-      full_name:               data.full_name,
-      date_of_birth:           data.date_of_birth || null,
-      age:                     data.age ?? null,
-      phone:                   data.phone,
-      secondary_phone:         data.secondary_phone || null,
-      address:                 data.address || null,
-      national_id:             data.national_id || null,
-      emergency_contact_name:  data.emergency_contact_name || null,
-      emergency_contact_phone: data.emergency_contact_phone || null,
-      blood_type:              data.blood_type || null,
+      `).run({
+        clinic_id:               req.clinicId,
+        patient_code:            code,
+        full_name:               data.full_name,
+        date_of_birth:           data.date_of_birth || null,
+        age:                     data.age ?? null,
+        phone:                   data.phone || '',
+        secondary_phone:         data.secondary_phone || null,
+        address:                 data.address || null,
+        national_id:             data.national_id || null,
+        emergency_contact_name:  data.emergency_contact_name || null,
+        emergency_contact_phone: data.emergency_contact_phone || null,
+      });
+      return { id: result.lastInsertRowid, code };
     });
+    const created = createPatient.immediate();
 
-    const newPatient = db.prepare(`SELECT * FROM patients WHERE id = ?`).get(result.lastInsertRowid);
+    const rawPatient = db.prepare(`SELECT * FROM patients WHERE id = ? AND clinic_id = ?`).get(created.id, req.clinicId);
+    const newPatient = sanitizePatientForRole(rawPatient, req.user.role, { stripCode: false });
 
     auditLog({
       clinicId: req.clinicId,
       userId: req.user.id,
       action: 'CREATE',
       entityType: 'patients',
-      entityId: result.lastInsertRowid,
-      details: `Created patient ${code}`,
+      entityId: created.id,
+      details: 'Patient record created',
       ipAddress: req.ip,
     });
 
@@ -229,13 +286,166 @@ router.post('/', requireRole('receptionist', 'main_doctor'), requireActiveSubscr
 });
 
 // ---------------------------------------------------------------------------
+// DELETE /api/v1/patients/:id – permanent clinic-scoped patient purge
+// ---------------------------------------------------------------------------
+router.delete('/:id', requireRole('main_doctor', 'assistant_doctor', 'receptionist'), requirePatientDeleteAccess, (req, res, next) => {
+  try {
+    const patientId = parsePositiveIntId(req.params.id);
+    if (!patientId) return next(createValidationError('Invalid patient ID.'));
+    const db = getDb();
+    const patient = db.prepare('SELECT id FROM patients WHERE id = ? AND clinic_id = ?').get(patientId, req.clinicId);
+    if (!patient) return next(createNotFoundError(`Patient #${patientId} not found.`));
+
+    const crossClinicLinks = [
+      ['appointments', 'patient_id'],
+      ['visits', 'patient_id'],
+      ['consultations', 'patient_id'],
+      ['prescriptions', 'patient_id'],
+      ['financial_records', 'patient_id'],
+      ['ultrasound_attachments', 'patient_id'],
+    ].some(([table, patientColumn]) => db.prepare(
+      `SELECT 1 FROM ${table} WHERE ${patientColumn} = ? AND clinic_id IS NOT ? LIMIT 1`
+    ).get(patient.id, req.clinicId));
+    if (crossClinicLinks) {
+      return res.status(409).json({
+        success: false,
+        message: 'Patient data is linked to a different clinic and cannot be safely deleted.',
+      });
+    }
+
+    const uploadRoot = resolveUploadPaths().ultrasoundDir;
+    const attachments = db.prepare(`
+      SELECT id, file_path FROM ultrasound_attachments
+      WHERE clinic_id = ? AND (
+        patient_id = ?
+        OR visit_id IN (SELECT id FROM visits WHERE clinic_id = ? AND patient_id = ?)
+        OR consultation_id IN (SELECT id FROM consultations WHERE clinic_id = ? AND patient_id = ?)
+      )
+    `).all(req.clinicId, patient.id, req.clinicId, patient.id, req.clinicId, patient.id);
+
+    const purgePatient = db.transaction(() => {
+      // Remove audit rows tied to the patient's existing records. A generic,
+      // non-identifying deletion event is recorded after the purge succeeds.
+      db.prepare(`
+        DELETE FROM audit_log
+        WHERE clinic_id = ? AND (
+          (entity_type = 'patients' AND entity_id = ?)
+          OR (entity_type = 'appointment' AND entity_id IN (SELECT id FROM appointments WHERE clinic_id = ? AND patient_id = ?))
+          OR (entity_type = 'visit' AND entity_id IN (SELECT id FROM visits WHERE clinic_id = ? AND patient_id = ?))
+          OR (entity_type = 'consultation' AND entity_id IN (SELECT id FROM consultations WHERE clinic_id = ? AND patient_id = ?))
+          OR (entity_type = 'prescription' AND entity_id IN (SELECT id FROM prescriptions WHERE clinic_id = ? AND patient_id = ?))
+          OR (entity_type = 'financial_record' AND entity_id IN (
+            SELECT id FROM financial_records WHERE clinic_id = ? AND (
+              patient_id = ?
+              OR visit_id IN (SELECT id FROM visits WHERE clinic_id = ? AND patient_id = ?)
+              OR appointment_id IN (SELECT id FROM appointments WHERE clinic_id = ? AND patient_id = ?)
+            )
+          ))
+          OR (entity_type = 'ultrasound_attachment' AND entity_id IN (
+            SELECT id FROM ultrasound_attachments WHERE clinic_id = ? AND (
+              patient_id = ?
+              OR visit_id IN (SELECT id FROM visits WHERE clinic_id = ? AND patient_id = ?)
+              OR consultation_id IN (SELECT id FROM consultations WHERE clinic_id = ? AND patient_id = ?)
+            )
+          ))
+        )
+      `).run(...Array.from({ length: 11 }, () => [req.clinicId, patient.id]).flat());
+
+      // Remove money records rather than leaving patient-less rows in the clinic ledger.
+      db.prepare(`
+        WITH RECURSIVE related_financial(id) AS (
+          SELECT id FROM financial_records
+          WHERE clinic_id = ? AND (
+            patient_id = ?
+            OR visit_id IN (SELECT id FROM visits WHERE clinic_id = ? AND patient_id = ?)
+            OR appointment_id IN (SELECT id FROM appointments WHERE clinic_id = ? AND patient_id = ?)
+          )
+          UNION
+          SELECT f.id FROM financial_records f
+          JOIN related_financial related ON f.refund_of_id = related.id
+          WHERE f.clinic_id = ?
+        )
+        DELETE FROM financial_records WHERE clinic_id = ? AND id IN (SELECT id FROM related_financial)
+      `).run(req.clinicId, patient.id, req.clinicId, patient.id, req.clinicId, patient.id, req.clinicId, req.clinicId);
+
+      // Delete dependent rows explicitly before the patient row. Relying on
+      // SQLite cascades here causes the tenant-link UPDATE triggers to reject
+      // FK actions such as visits.appointment_id = NULL during the cascade.
+      db.prepare(`
+        DELETE FROM ultrasound_attachments
+        WHERE clinic_id = ? AND (
+          patient_id = ?
+          OR visit_id IN (SELECT id FROM visits WHERE clinic_id = ? AND patient_id = ?)
+          OR consultation_id IN (SELECT id FROM consultations WHERE clinic_id = ? AND patient_id = ?)
+        )
+      `).run(req.clinicId, patient.id, req.clinicId, patient.id, req.clinicId, patient.id);
+      db.prepare('DELETE FROM prescriptions WHERE clinic_id = ? AND patient_id = ?').run(req.clinicId, patient.id);
+      db.prepare('DELETE FROM consultations WHERE clinic_id = ? AND patient_id = ?').run(req.clinicId, patient.id);
+      db.prepare('DELETE FROM visits WHERE clinic_id = ? AND patient_id = ?').run(req.clinicId, patient.id);
+      db.prepare('DELETE FROM appointments WHERE clinic_id = ? AND patient_id = ?').run(req.clinicId, patient.id);
+
+      const result = db.prepare('DELETE FROM patients WHERE id = ? AND clinic_id = ?').run(patient.id, req.clinicId);
+      if (result.changes !== 1) throw new Error('Patient record changed during deletion.');
+    });
+    purgePatient.immediate();
+
+    const resolveUploadPath = (storedPath) => resolveSafePath(uploadRoot, storedPath);
+    let attachmentCleanupPending = false;
+    for (const attachment of attachments) {
+      try {
+        const stillReferenced = db.prepare('SELECT 1 FROM ultrasound_attachments WHERE clinic_id = ? AND file_path = ? LIMIT 1').get(req.clinicId, attachment.file_path);
+        if (stillReferenced) continue;
+        let filePath = resolveUploadPath(attachment.file_path);
+        if (filePath && !fs.existsSync(filePath)) {
+          const legacyPath = path.join(uploadRoot, path.basename(attachment.file_path));
+          const root = path.resolve(uploadRoot);
+          if (legacyPath.startsWith(`${root}${path.sep}`)) filePath = legacyPath;
+        }
+        if (filePath) fs.rmSync(filePath, { force: true });
+      } catch (fileError) {
+        attachmentCleanupPending = true;
+        console.error('[PatientPurge] Could not remove an attachment file:', fileError.message);
+      }
+    }
+
+    auditLog({
+      clinicId: req.clinicId,
+      userId: req.user.id,
+      action: 'DELETE_PATIENT_RECORD',
+      entityType: 'patients',
+      details: 'Patient record and linked clinic data permanently deleted.',
+      ipAddress: req.ip,
+    });
+
+    return res.json({
+      success: true,
+      attachment_cleanup_pending: attachmentCleanupPending,
+      message: 'Patient record and linked clinic data permanently deleted.',
+    });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+// ---------------------------------------------------------------------------
 // PUT /api/v1/patients/:id
 // ---------------------------------------------------------------------------
 router.put('/:id', requireRole('receptionist', 'assistant_doctor', 'main_doctor'), requireActiveSubscription, (req, res, next) => {
   try {
+    const patientId = parsePositiveIntId(req.params.id);
+    if (!patientId) return next(createValidationError('Invalid patient ID.'));
+    if (Object.hasOwn(req.body, 'age') || Object.hasOwn(req.body, 'date_of_birth')) {
+      return res.status(400).json({ success: false, message: 'Age and date of birth can only be changed by the assistant doctor during the initial examination.' });
+    }
+    if (req.user.role !== 'main_doctor' && Object.hasOwn(req.body, 'national_id')) {
+      return res.status(403).json({ status: 'error', message: 'Only the lead doctor can update national ID.' });
+    }
+    if (req.user.role === 'assistant_doctor' && ['emergency_contact_name', 'emergency_contact_phone', 'secondary_phone'].some((field) => Object.hasOwn(req.body, field))) {
+      return res.status(403).json({ status: 'error', message: 'Your role cannot modify contact fields.' });
+    }
     const db = getDb();
-    const patient = db.prepare(`SELECT id FROM patients WHERE id = ? AND clinic_id = ?`).get(req.params.id, req.clinicId);
-    if (!patient) return next(createNotFoundError(`Patient #${req.params.id} not found.`));
+    const patient = db.prepare(`SELECT id FROM patients WHERE id = ? AND clinic_id = ?`).get(patientId, req.clinicId);
+    if (!patient) return next(createNotFoundError(`Patient #${patientId} not found.`));
 
     const { valid, errors, data } = validatePatientInput(req.body, true, clinicDate(db, req.clinicId));
     if (!valid) return next(createValidationError(errors.join(' | ')));
@@ -246,16 +456,17 @@ router.put('/:id', requireRole('receptionist', 'assistant_doctor', 'main_doctor'
 
     const setClauses = Object.keys(data).map(k => `${k} = @${k}`).join(', ');
     db.prepare(`UPDATE patients SET ${setClauses} WHERE id = @id AND clinic_id = @clinic_id`)
-      .run({ ...data, id: req.params.id, clinic_id: req.clinicId });
+      .run({ ...data, id: patientId, clinic_id: req.clinicId });
 
-    const updated = db.prepare(`SELECT * FROM patients WHERE id = ?`).get(req.params.id);
+    const rawUpdated = db.prepare(`SELECT * FROM patients WHERE id = ? AND clinic_id = ?`).get(patientId, req.clinicId);
+    const updated = sanitizePatientForRole(rawUpdated, req.user.role, { stripCode: true });
 
     auditLog({
       clinicId: req.clinicId,
       userId: req.user.id,
       action: 'UPDATE',
       entityType: 'patients',
-      entityId: req.params.id,
+      entityId: patientId,
       details: `Updated fields: ${Object.keys(data).join(', ')}`,
       ipAddress: req.ip,
     });
@@ -274,11 +485,13 @@ router.get(
   requireRole('assistant_doctor', 'main_doctor'),
   (req, res, next) => {
     try {
+      const patientId = parsePositiveIntId(req.params.id);
+      if (!patientId) return next(createValidationError('Invalid patient ID.'));
       const db = getDb();
       const patient = db.prepare(
-        `SELECT id, patient_code, full_name, age, blood_type, phone, address, date_of_birth FROM patients WHERE id = ? AND clinic_id = ?`
-      ).get(req.params.id, req.clinicId);
-      if (!patient) return next(createNotFoundError(`Patient #${req.params.id} not found.`));
+        `SELECT id, patient_code, full_name, age, phone, address, date_of_birth FROM patients WHERE id = ? AND clinic_id = ?`
+      ).get(patientId, req.clinicId);
+      if (!patient) return next(createNotFoundError(`Patient #${patientId} not found.`));
 
       const visits = db.prepare(`
         SELECT v.*,
@@ -313,10 +526,7 @@ router.get(
             WHERE p.consultation_id IN (${cPlaceholders}) AND p.clinic_id = ?
           `).all(...consultIds, req.clinicId);
 
-          prescriptions = rawRx.map(rx => ({
-            ...rx,
-            items: db.prepare('SELECT * FROM prescription_items WHERE prescription_id = ? ORDER BY sort_order, id').all(rx.id),
-          }));
+          prescriptions = attachPrescriptionItems(db, rawRx);
         }
 
         attachments = db.prepare(`
@@ -355,10 +565,13 @@ router.get(
         try { requested_labs = v.requested_labs_json ? JSON.parse(v.requested_labs_json) : []; } catch { requested_labs = []; }
         let lab_results = {};
         try { lab_results = v.lab_results_json ? JSON.parse(v.lab_results_json) : {}; } catch { lab_results = {}; }
+        let lab_result_dates = {};
+        try { lab_result_dates = v.lab_result_dates_json ? JSON.parse(v.lab_result_dates_json) : {}; } catch { lab_result_dates = {}; }
         return {
           ...v,
-          requested_labs: Array.isArray(requested_labs) ? requested_labs : [],
-          lab_results: lab_results && typeof lab_results === 'object' && !Array.isArray(lab_results) ? lab_results : {},
+          requested_labs: Array.isArray(requested_labs) ? [...new Set(requested_labs.map(canonicalAssistantLabName))] : [],
+          lab_results: normalizeAssistantLabMap(lab_results),
+          lab_result_dates: normalizeAssistantLabMap(lab_result_dates),
           other_lab_results: v.other_lab_results || '',
           diagnosis: primaryConsult?.diagnosis || null,
           clinical_notes: primaryConsult?.clinical_notes || null,

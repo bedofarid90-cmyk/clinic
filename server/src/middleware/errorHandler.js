@@ -14,9 +14,9 @@
  * @returns {number} HTTP status code.
  */
 function resolveStatusCode(err) {
-  // Explicit status code set on error object
-  if (err.statusCode) return err.statusCode;
-  if (err.status)     return err.status;
+  // Explicit status code set on error object (validate HTTP range)
+  const explicit = err.statusCode ?? err.status;
+  if (Number.isInteger(explicit) && explicit >= 400 && explicit <= 599) return explicit;
 
   // JWT errors
   if (err.name === 'TokenExpiredError' || err.name === 'JsonWebTokenError' || err.name === 'NotBeforeError') {
@@ -41,11 +41,9 @@ function resolveStatusCode(err) {
     return 500;
   }
 
-  // Multer file size error
+  // Multer errors
   if (err.code === 'LIMIT_FILE_SIZE') return 413;
-
-  // Multer unexpected field
-  if (err.code === 'LIMIT_UNEXPECTED_FILE') return 400;
+  if (['LIMIT_UNEXPECTED_FILE', 'LIMIT_FILE_COUNT', 'LIMIT_PART_COUNT', 'LIMIT_FIELD_KEY', 'LIMIT_FIELD_VALUE', 'LIMIT_FIELD_COUNT', 'LIMIT_FIELD_SIZE'].includes(err.code)) return 400;
 
   return 500;
 }
@@ -70,6 +68,9 @@ function resolveMessage(err, status) {
   // Multer
   if (err.code === 'LIMIT_FILE_SIZE')         return 'Uploaded file exceeds the permitted size limit.';
   if (err.code === 'LIMIT_UNEXPECTED_FILE')   return 'Unexpected file field in upload request.';
+  if (['LIMIT_FILE_COUNT', 'LIMIT_PART_COUNT', 'LIMIT_FIELD_KEY', 'LIMIT_FIELD_VALUE', 'LIMIT_FIELD_COUNT', 'LIMIT_FIELD_SIZE'].includes(err.code)) {
+    return 'Upload request exceeds permitted multipart limits.';
+  }
 
   // SQLite unique constraint – expose safe message
   if (err.code === 'SQLITE_CONSTRAINT_UNIQUE' || (err.message && err.message.includes('UNIQUE constraint'))) {
@@ -104,9 +105,9 @@ function errorHandler(err, req, res, next) {
   const status  = resolveStatusCode(err);
   const message = resolveMessage(err, status);
 
-  // Always log full error server-side
+  // Always log full error server-side without query strings that may contain PHI/search terms
   const logLevel = status >= 500 ? 'error' : 'warn';
-  console[logLevel](`[ErrorHandler] ${req.method} ${req.originalUrl} → ${status}: ${err.message}`);
+  console[logLevel](`[ErrorHandler] ${req.method} ${req.path} → ${status}: ${err.message}`);
 
   if (status >= 500 && err.stack) {
     console.error(err.stack);

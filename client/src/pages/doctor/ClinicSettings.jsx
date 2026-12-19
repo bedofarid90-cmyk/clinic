@@ -16,16 +16,27 @@ import { Select } from '../../components/ui/Select';
 import ClinicPrintTemplateField from '../../components/ClinicPrintTemplateField';
 import { Modal } from '../../components/ui/Modal';
 import { Badge } from '../../components/ui/Badge';
-import { CLINIC_FEATURES } from '../../utils/clinicFeatures';
+import { CLINIC_CORE_FEATURES } from '../../utils/clinicFeatures';
 import { useLanguage } from '../../utils/LanguageContext';
 import { useConfirm } from '../../components/ui/ConfirmProvider';
-import { DEFAULT_ASSISTANT_LAB_TESTS, STANDARD_ASSISTANT_LAB_TESTS } from '../../utils/assistantLabTests';
+import { DEFAULT_ASSISTANT_LAB_TESTS, orderAssistantLabTests, STANDARD_ASSISTANT_LAB_TESTS } from '../../utils/assistantLabTests';
 
 const STAFF_ROLES = [
   { value: 'receptionist',     label: 'Receptionist' },
   { value: 'assistant_doctor', label: 'Assistant Doctor' },
   { value: 'main_doctor',      label: 'Main Doctor' },
 ];
+
+const TRIAGE_FIELD_OPTIONS = [
+  ['chief_complaint', 'Chief Complaint'], ['lab_results', 'Lab Results'],
+  ['vital_signs', 'Vital Signs'], ['lmp_date', 'LMP Date'],
+  ['gravida', 'Pregnancies (G)'], ['para', 'Births (P)'], ['abortions', 'Abortions (A)'],
+  ['ectopic_pregnancies', 'Ectopic Pregnancies (E)'],
+  ['living_children_male', 'Living Male Children'], ['living_children_female', 'Living Female Children'],
+  ['delivery_interval', 'Last Delivery Interval'],
+  ['medical_history', 'Medical History & Notes'], ['attachments', 'Attachments'],
+];
+const REQUIRED_WORKFLOW_FEATURES = new Set(['patients', 'appointments', 'triage', 'consultations']);
 
 export default function ClinicSettings() {
   const qc = useQueryClient();
@@ -37,10 +48,16 @@ export default function ClinicSettings() {
   const [passwordMember, setPasswordMember] = useState(null);
   const [assistantLabs, setAssistantLabs] = useState(DEFAULT_ASSISTANT_LAB_TESTS);
   const [customLab, setCustomLab] = useState('');
+  const [triageFields, setTriageFields] = useState(TRIAGE_FIELD_OPTIONS.map(([key]) => key));
+  const [triageAllowedUsers, setTriageAllowedUsers] = useState(null);
+  const [patientDeleteUsers, setPatientDeleteUsers] = useState([]);
+  const [legacyReceptionCanPerformInitialExam, setLegacyReceptionCanPerformInitialExam] = useState(false);
 
   const { data: profileData } = useQuery({
     queryKey: ['clinic', 'profile'],
     queryFn: api.clinic.getProfile,
+    staleTime: 0,
+    refetchOnWindowFocus: false,
   });
 
   const { data: staffData, isLoading: staffLoading } = useQuery({
@@ -49,7 +66,7 @@ export default function ClinicSettings() {
     enabled: Boolean(profileData?.data?.enabled_features?.includes('team_management')),
   });
 
-  const { register, handleSubmit, reset, getValues, watch } = useForm();
+  const { register, handleSubmit, reset, watch, setValue } = useForm();
   const staffForm = useForm({ defaultValues: { role: 'receptionist' } });
   const editForm = useForm();
   const passwordForm = useForm();
@@ -57,7 +74,11 @@ export default function ClinicSettings() {
   useEffect(() => {
     if (profileData?.data) {
       reset(profileData.data);
-      setAssistantLabs(profileData.data.assistant_lab_tests || DEFAULT_ASSISTANT_LAB_TESTS);
+      setAssistantLabs(orderAssistantLabTests(profileData.data.assistant_lab_tests || DEFAULT_ASSISTANT_LAB_TESTS));
+      setTriageFields(profileData.data.triage_settings?.visible_fields || TRIAGE_FIELD_OPTIONS.map(([key]) => key));
+      setTriageAllowedUsers(profileData.data.triage_settings?.allowed_user_ids ?? null);
+      setPatientDeleteUsers(profileData.data.patient_delete_user_ids || []);
+      setLegacyReceptionCanPerformInitialExam(profileData.data.triage_settings?.reception_can_perform === true);
     }
   }, [profileData?.data, reset]);
 
@@ -82,6 +103,24 @@ export default function ClinicSettings() {
       qc.invalidateQueries({ queryKey: ['clinic', 'profile'] });
     },
     onError: (err) => toast.error(err?.response?.data?.message || t('Could not save assistant lab tests')),
+  });
+
+  const saveTriageSettings = useMutation({
+    mutationFn: api.clinic.updateTriageSettings,
+    onSuccess: () => {
+      toast.success(t('Initial examination settings saved'));
+      qc.invalidateQueries({ queryKey: ['clinic', 'profile'] });
+    },
+    onError: (err) => toast.error(err?.response?.data?.message || t('Could not save initial examination settings')),
+  });
+
+  const savePatientDeleteAccess = useMutation({
+    mutationFn: api.clinic.updatePatientDeleteAccess,
+    onSuccess: () => {
+      toast.success(t('Patient deletion access saved'));
+      qc.invalidateQueries({ queryKey: ['clinic', 'profile'] });
+    },
+    onError: (err) => toast.error(err?.response?.data?.message || t('Could not save patient deletion access')),
   });
 
   const createStaff = useMutation({
@@ -137,14 +176,21 @@ export default function ClinicSettings() {
   });
 
   const staff = staffData?.data || [];
-  const hasProPrintDesign = ['pro', 'enterprise'].includes(profileData?.data?.plan_id);
+  const assistantStaff = staff.filter(member => member.role === 'assistant_doctor' && member.is_active);
+  const initialExamStaff = staff.filter(member => ['assistant_doctor', 'receptionist'].includes(member.role) && member.is_active);
+  const hasProPrintDesign = profileData?.data?.plan_features?.includes('clinic_printing');
   const canManagePrintDesigns = hasProPrintDesign && Boolean(user?.is_owner);
-  const canManageAssistantLabs = hasProPrintDesign && Boolean(user?.is_owner);
-  const enabledFeatures = watch('enabled_features') || profileData?.data?.enabled_features || [];
+  const hasAssistantLabPlan = profileData?.data?.plan_features?.includes('assistant_lab_customization');
+  const canManageAssistantLabs = hasAssistantLabPlan && Boolean(user?.is_owner);
+  const configuredFeatures = watch('enabled_features') || profileData?.data?.enabled_features || [];
+  const planFeatures = profileData?.data?.plan_features || [];
+  const enabledFeatures = [...new Set([...configuredFeatures, ...[...REQUIRED_WORKFLOW_FEATURES].filter(feature => planFeatures.includes(feature))])];
+  const planFeaturesLoaded = Array.isArray(profileData?.data?.plan_features);
+  const higherPlanFeatures = profileData?.data?.higher_plan_features || [];
   const toggleFeature = (feature, checked) => {
-    const next = new Set(getValues('enabled_features') || enabledFeatures);
+    const next = new Set(enabledFeatures);
     if (checked) next.add(feature); else next.delete(feature);
-    reset({ ...(profileData?.data || {}), enabled_features: [...next] });
+    setValue('enabled_features', [...next], { shouldDirty: true });
   };
 
   return (
@@ -214,7 +260,7 @@ export default function ClinicSettings() {
             <h2 className="font-semibold text-slate-900 dark:text-slate-100">{t('Assistant Lab Results')}</h2>
             <p className="mt-1 text-xs text-slate-500">{t('Choose the tests that appear on your assistants’ visit forms. Each clinic keeps its own list.')}</p>
           </div>
-          {canManageAssistantLabs && <Button size="sm" loading={saveAssistantLabs.isPending} leftIcon={<Save size={14} />} onClick={() => saveAssistantLabs.mutate(assistantLabs)}>{t('Save Lab List')}</Button>}
+          {canManageAssistantLabs && <Button size="sm" loading={saveAssistantLabs.isPending} leftIcon={<Save size={14} />} onClick={() => saveAssistantLabs.mutate(orderAssistantLabTests(assistantLabs))}>{t('Save Lab List')}</Button>}
         </div>
         {canManageAssistantLabs ? <>
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
@@ -232,8 +278,75 @@ export default function ClinicSettings() {
           {assistantLabs.filter((test) => !STANDARD_ASSISTANT_LAB_TESTS.includes(test)).length > 0 && <div className="flex flex-wrap gap-2">
             {assistantLabs.filter((test) => !STANDARD_ASSISTANT_LAB_TESTS.includes(test)).map((test) => <span key={test} dir="ltr" className="inline-flex items-center gap-2 rounded-full bg-primary-50 px-3 py-1 text-xs text-primary-700 dark:bg-primary-900/30 dark:text-primary-300">{test}<button type="button" aria-label={`${t('Remove')} ${test}`} onClick={() => setAssistantLabs((current) => current.filter((item) => item !== test))}>×</button></span>)}
           </div>}
-          <p className="text-xs text-slate-500">{t('The Blood Group field uses fixed blood-type choices. Positive/negative results are shown in English, left to right.')}</p>
-        </> : <p className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-300">{hasProPrintDesign ? t('Only the clinic owner can manage assistant lab tests.') : t('Per-clinic lab settings are available with the Professional and Enterprise plans.')}</p>}
+        </> : <p className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-300">{hasAssistantLabPlan ? t('Only the clinic owner can manage assistant lab tests.') : t('Per-clinic lab settings are available with the Professional and Enterprise plans.')}</p>}
+      </section>
+
+      <section className="space-y-4 rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-700 dark:bg-slate-900">
+        <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-3 dark:border-slate-800">
+          <div>
+            <h2 className="font-semibold text-slate-900 dark:text-slate-100">{t('Initial Examination Form & Access')}</h2>
+            <p className="mt-1 text-xs text-slate-500">{t('Choose which sections appear in the initial examination and who may complete it.')}</p>
+          </div>
+          {user?.is_owner && <Button size="sm" loading={saveTriageSettings.isPending} leftIcon={<Save size={14} />} onClick={() => {
+            const selectedIds = triageAllowedUsers === null
+              ? [...assistantStaff.map(member => member.id), ...(legacyReceptionCanPerformInitialExam ? initialExamStaff.filter(member => member.role === 'receptionist').map(member => member.id) : [])]
+              : [...new Set([...triageAllowedUsers, ...(legacyReceptionCanPerformInitialExam ? initialExamStaff.filter(member => member.role === 'receptionist').map(member => member.id) : [])])];
+            const receptionistSelected = initialExamStaff.some(member => member.role === 'receptionist' && selectedIds.includes(member.id));
+            saveTriageSettings.mutate({
+              visible_fields: triageFields,
+              allowed_user_ids: selectedIds,
+              reception_can_perform: receptionistSelected,
+            });
+          }}>{t('Save Initial Examination Settings')}</Button>}
+        </div>
+        <div>
+          <h3 className="mb-2 text-sm font-medium text-slate-800 dark:text-slate-200">{t('Sections shown in the initial examination')}</h3>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+            {TRIAGE_FIELD_OPTIONS.map(([key, label]) => (
+              <label key={key} className="flex cursor-pointer items-center gap-2 rounded-lg border border-slate-200 p-2.5 text-sm dark:border-slate-700">
+                <input type="checkbox" checked={triageFields.includes(key)} disabled={!user?.is_owner} onChange={event => setTriageFields(current => event.target.checked ? [...current, key] : current.filter(field => field !== key))} className="h-4 w-4 accent-primary-600" />
+                <span>{t(label)}</span>
+              </label>
+            ))}
+          </div>
+        </div>
+        <div>
+          <h3 className="mb-2 text-sm font-medium text-slate-800 dark:text-slate-200">{t('Accounts allowed to perform the initial examination')}</h3>
+          <p className="mb-2 text-xs text-slate-500">{t('Choose assistant doctors and reception accounts. The main doctor can always perform the initial examination.')}</p>
+          {initialExamStaff.length ? <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+            {initialExamStaff.map(member => {
+              const selected = triageAllowedUsers === null
+                ? member.role === 'assistant_doctor' || legacyReceptionCanPerformInitialExam
+                : triageAllowedUsers.includes(member.id) || (member.role === 'receptionist' && legacyReceptionCanPerformInitialExam);
+              return <label key={member.id} className="flex cursor-pointer items-center gap-2 rounded-lg border border-slate-200 p-2.5 text-sm dark:border-slate-700">
+                <input type="checkbox" checked={selected} disabled={!user?.is_owner} onChange={event => {
+                  const current = new Set(triageAllowedUsers === null
+                    ? [...assistantStaff.map(account => account.id), ...(legacyReceptionCanPerformInitialExam ? initialExamStaff.filter(account => account.role === 'receptionist').map(account => account.id) : [])]
+                    : [...triageAllowedUsers, ...(legacyReceptionCanPerformInitialExam ? initialExamStaff.filter(account => account.role === 'receptionist').map(account => account.id) : [])]);
+                  if (event.target.checked) current.add(member.id); else current.delete(member.id);
+                  setTriageAllowedUsers([...current]);
+                  setLegacyReceptionCanPerformInitialExam(false);
+                }} className="h-4 w-4 accent-primary-600" />
+                <span>{member.full_name} <span className="text-xs text-slate-500">({t(member.role === 'receptionist' ? 'Receptionist' : 'Assistant Doctor')} · @{member.username})</span></span>
+              </label>;
+            })}
+          </div> : <p className="rounded-lg border border-slate-200 p-3 text-sm text-slate-500 dark:border-slate-700">{t('No active assistant or reception accounts are available. The main doctor can still perform the initial examination.')}</p>}
+        </div>
+        <div className="border-t border-slate-100 pt-4 dark:border-slate-800">
+          <div className="mb-3 flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-medium text-slate-800 dark:text-slate-200">{t('Accounts allowed to permanently delete patient files')}</h3>
+              <p className="mt-1 text-xs text-slate-500">{t('The main doctor can always delete. Select which active assistant or reception accounts may also permanently delete a patient file.')}</p>
+            </div>
+            {user?.is_owner && <Button size="sm" loading={savePatientDeleteAccess.isPending} leftIcon={<Save size={14} />} onClick={() => savePatientDeleteAccess.mutate(patientDeleteUsers)}>{t('Save deletion permissions')}</Button>}
+          </div>
+          {initialExamStaff.length ? <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+            {initialExamStaff.map(member => <label key={member.id} className="flex cursor-pointer items-center gap-2 rounded-lg border border-slate-200 p-2.5 text-sm dark:border-slate-700">
+              <input type="checkbox" checked={patientDeleteUsers.includes(member.id)} disabled={!user?.is_owner} onChange={event => setPatientDeleteUsers(current => event.target.checked ? [...new Set([...current, member.id])] : current.filter(id => id !== member.id))} className="h-4 w-4 accent-primary-600" />
+              <span>{member.full_name} <span className="text-xs text-slate-500">({t(member.role === 'receptionist' ? 'Receptionist' : 'Assistant Doctor')} · @{member.username})</span></span>
+            </label>)}
+          </div> : <p className="rounded-lg border border-slate-200 p-3 text-sm text-slate-500 dark:border-slate-700">{t('No active assistant or reception accounts are available. The main doctor can always delete patient files.')}</p>}
+        </div>
       </section>
 
       <form onSubmit={handleSubmit(d => updateProfile.mutate(d))} className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700 p-5 space-y-4">
@@ -245,14 +358,17 @@ export default function ClinicSettings() {
           <Button type="submit" size="sm" loading={updateProfile.isPending} leftIcon={<Save size={14} />}>{t('Save Features')}</Button>
         </div>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-          {CLINIC_FEATURES.map(feature => {
-            const checked = enabledFeatures.includes(feature.id);
+          {CLINIC_CORE_FEATURES.map(feature => {
+            const includedInPlan = planFeaturesLoaded && planFeatures.includes(feature.id);
+            const includedInHigherPlan = higherPlanFeatures.includes(feature.id);
+            const requiredForWorkflow = REQUIRED_WORKFLOW_FEATURES.has(feature.id);
+            const checked = includedInPlan && (requiredForWorkflow || enabledFeatures.includes(feature.id));
             const hasDependents = feature.id === 'patients' && enabledFeatures.some(id => ['appointments', 'triage', 'consultations', 'prescriptions', 'uploads'].includes(id));
             return (
-              <label key={feature.id} className="flex items-start gap-3 rounded-lg border border-slate-200 dark:border-slate-700 p-3 cursor-pointer">
-                <input type="checkbox" checked={checked} disabled={checked && hasDependents}
+              <label key={feature.id} className={`flex items-start gap-3 rounded-lg border border-slate-200 dark:border-slate-700 p-3 ${includedInPlan ? 'cursor-pointer' : 'cursor-not-allowed opacity-70'}`}>
+                <input type="checkbox" checked={checked} disabled={!includedInPlan || requiredForWorkflow || (checked && hasDependents)}
                   onChange={e => toggleFeature(feature.id, e.target.checked)} className="mt-1 h-4 w-4 accent-primary-600" />
-                <span><span className="block text-sm font-medium text-slate-800 dark:text-slate-100">{t(feature.label)}</span><span className="block text-xs text-slate-500 mt-0.5">{t(feature.description)}{hasDependents ? ` · ${t('Turn off dependent features first')}` : ''}</span></span>
+                <span className="min-w-0 flex-1"><span className="flex flex-wrap items-center gap-2"><span className="text-sm font-medium text-slate-800 dark:text-slate-100">{t(feature.label)}</span>{requiredForWorkflow && includedInPlan && <Badge variant="info" size="sm">{t('Required for the visit workflow')}</Badge>}{planFeaturesLoaded && !includedInPlan && <Badge variant="warning" size="sm">{t(includedInHigherPlan ? 'Available in higher plans' : 'Not included in your current plan')}</Badge>}</span><span className="block text-xs text-slate-500 mt-0.5">{t(feature.description)}{hasDependents ? ` · ${t('Turn off dependent features first')}` : ''}</span></span>
               </label>
             );
           })}
@@ -357,7 +473,7 @@ export default function ClinicSettings() {
           {passwordForm.formState.errors.password && <p className="text-xs text-red-600">{passwordForm.formState.errors.password.message}</p>}
           <p className="text-xs text-slate-500">{t('The old password cannot be viewed. Resetting it revokes all active sessions for this account.')}</p>
           <div className="flex justify-end gap-2 pt-3 border-t border-slate-200 dark:border-slate-700">
-            <Button type="button" variant="secondary" onClick={() => setPasswordMember(null)}>{t('Cancel')}</Button>
+            <Button type="button" variant="secondary" onClick={() => { setPasswordMember(null); passwordForm.reset(); }}>{t('Cancel')}</Button>
             <Button type="submit" loading={resetStaffPassword.isPending}>{t('Reset Password')}</Button>
           </div>
         </form>

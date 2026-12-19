@@ -16,6 +16,65 @@ const JWT_SECRET = process.env.JWT_SECRET;
 
 /** @type {string} JWT expiry duration */
 const JWT_EXPIRY = process.env.JWT_EXPIRY || '24h';
+const AUTH_COOKIE_NAME = 'clinic_session';
+const TAB_ID_HEADER = 'x-clinic-tab-id';
+
+function getTabSessionId(req) {
+  const value = req.headers[TAB_ID_HEADER];
+  return typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)
+    ? value.toLowerCase()
+    : null;
+}
+
+function getAuthCookieName(req) {
+  const tabId = getTabSessionId(req);
+  return tabId ? `${AUTH_COOKIE_NAME}_${tabId}` : AUTH_COOKIE_NAME;
+}
+
+function authCookieOptions() {
+  const requestedSameSite = String(process.env.COOKIE_SAME_SITE || 'lax').toLowerCase();
+  const sameSite = ['strict', 'lax', 'none'].includes(requestedSameSite) ? requestedSameSite : 'lax';
+  const secureOverride = String(process.env.COOKIE_SECURE || '').trim().toLowerCase();
+  let secure = process.env.NODE_ENV === 'production' || sameSite === 'none';
+  if (sameSite !== 'none' && secureOverride === 'false') secure = false;
+  if (sameSite !== 'none' && secureOverride === 'true') secure = true;
+  return {
+    httpOnly: true,
+    secure,
+    sameSite,
+    path: '/api/v1',
+  };
+}
+
+function isTrustedCookieOrigin(origin, req) {
+  let parsed;
+  try { parsed = new URL(origin); } catch { return false; }
+  if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password || parsed.origin !== origin) return false;
+  const configured = (process.env.CORS_ORIGINS || '').split(',').map((value) => value.trim()).filter(Boolean);
+  if (configured.includes(origin)) return true;
+  const requestHost = String(req.headers.host || '').toLowerCase();
+  if (requestHost && parsed.host.toLowerCase() === requestHost) return true;
+  const allowLocalOrigins = process.env.NODE_ENV !== 'production'
+    || process.env.ALLOW_LAN_ORIGINS === 'true'
+    || configured.length === 0;
+  if (!allowLocalOrigins) return false;
+  const host = parsed.hostname.toLowerCase();
+  if (['localhost', '127.0.0.1', '[::1]'].includes(host)) return true;
+  const octets = host.split('.').map(Number);
+  return octets.length === 4 && !octets.some((octet) => !Number.isInteger(octet) || octet < 0 || octet > 255) &&
+    (octets[0] === 10 || (octets[0] === 192 && octets[1] === 168) || (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31));
+}
+
+function getAuthCookie(req) {
+  const cookieHeader = req.headers.cookie || '';
+  const cookieName = getAuthCookieName(req);
+  for (const part of cookieHeader.split(';')) {
+    const separator = part.indexOf('=');
+    if (separator < 0 || part.slice(0, separator).trim() !== cookieName) continue;
+    try { return decodeURIComponent(part.slice(separator + 1).trim()); } catch { return null; }
+  }
+  return null;
+}
 
 /**
  * Signs a JWT payload and returns the token string.
@@ -25,7 +84,7 @@ const JWT_EXPIRY = process.env.JWT_EXPIRY || '24h';
  */
 function signToken(payload) {
   const jti = crypto.randomUUID();
-  const token = jwt.sign({ ...payload, jti }, JWT_SECRET, { expiresIn: JWT_EXPIRY });
+  const token = jwt.sign({ ...payload, jti }, JWT_SECRET, { algorithm: 'HS256', expiresIn: JWT_EXPIRY });
   const { exp } = jwt.decode(token);
   const db = getDb();
   db.prepare(`DELETE FROM auth_sessions WHERE expires_at <= ? OR (revoked_at IS NOT NULL AND julianday(revoked_at) < julianday('now', '-30 days'))`)
@@ -77,11 +136,22 @@ function authenticateToken(req, res, next) {
       token = parts[1];
     }
 
+    const cookieToken = !token ? getAuthCookie(req) : null;
+    if (cookieToken && !['GET', 'HEAD', 'OPTIONS'].includes(req.method.toUpperCase())) {
+      let origin = req.headers.origin;
+      if (!origin && req.headers.referer) {
+        try { origin = new URL(req.headers.referer).origin; } catch { origin = ''; }
+      }
+      if (origin && !isTrustedCookieOrigin(origin, req)) {
+        return res.status(403).json({ status: 'error', code: 'UNTRUSTED_ORIGIN', message: 'Request origin is not allowed.' });
+      }
+    }
+    if (!token) token = cookieToken;
     if (!token) {
       return res.status(401).json({ status: 'error', message: 'Authorization token missing.' });
     }
 
-    const decoded = jwt.verify(token, JWT_SECRET);
+    const decoded = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] });
     const db = getDb();
 
     const session = decoded.jti && db.prepare(`
@@ -95,13 +165,14 @@ function authenticateToken(req, res, next) {
 
     const user = db.prepare(`
       SELECT u.id, u.clinic_id, u.username, u.email, u.role, u.full_name, u.is_owner, u.is_active,
-             c.name AS clinic_name, c.slug AS clinic_slug, c.plan_id,
+             c.name AS clinic_name, c.slug AS clinic_slug, c.plan_id, sp.feature_flags_json AS plan_feature_flags_json,
              c.enabled_features_json,
              c.subscription_status, c.trial_ends_at, c.current_period_end,
              c.max_users, c.max_patients, c.max_storage_mb,
              c.currency AS clinic_currency, c.is_active AS clinic_is_active
       FROM users u
       LEFT JOIN clinics c ON u.clinic_id = c.id
+      LEFT JOIN subscription_plans sp ON sp.id = c.plan_id
       WHERE u.id = ?
     `).get(decoded.id);
 
@@ -122,6 +193,7 @@ function authenticateToken(req, res, next) {
     req.user = user;
     req.clinicId = user.clinic_id || null;
     req.clinicFeatures = user.clinic_id ? parseFeatures(user.enabled_features_json) : [];
+    req.planFeatures = user.clinic_id ? parseFeatures(user.plan_feature_flags_json) : [];
     return next();
   } catch (err) {
     if (err.name === 'TokenExpiredError') {
@@ -148,7 +220,7 @@ function requireRole(...roles) {
     if (!roles.includes(req.user.role)) {
       return res.status(403).json({
         status: 'error',
-        message: `Access denied. Required role(s): ${roles.join(', ')}. Your role: ${req.user.role}`,
+        message: 'Access denied. Insufficient permissions.',
       });
     }
 
@@ -185,8 +257,17 @@ function requireClinicFeature(feature) {
   return (req, res, next) => {
     if (!req.clinicId) return res.status(403).json({ status: 'error', code: 'CLINIC_REQUIRED', message: 'This feature requires a clinic workspace.' });
     const enabled = req.clinicFeatures || parseFeatures(req.user?.enabled_features_json);
-    if (!enabled.includes(feature)) {
+    if (!enabled.includes(feature) || !(req.planFeatures || []).includes(feature)) {
       return res.status(403).json({ status: 'error', code: 'FEATURE_DISABLED', feature, message: 'This feature is disabled for your clinic. Ask the clinic administrator to enable it.' });
+    }
+    return next();
+  };
+}
+
+function requirePlanFeature(feature) {
+  return (req, res, next) => {
+    if (!req.clinicId || !(req.planFeatures || []).includes(feature)) {
+      return res.status(403).json({ status: 'error', code: 'PLAN_FEATURE_NOT_INCLUDED', feature, message: 'This feature is not included in the clinic subscription plan.' });
     }
     return next();
   };
@@ -282,8 +363,14 @@ module.exports = {
   requireClinicOwner,
   requireTenant,
   requireClinicFeature,
+  requirePlanFeature,
   requireActiveSubscription,
   checkPlanLimit,
   signToken,
   auditLog,
+  AUTH_COOKIE_NAME,
+  getAuthCookie,
+  getAuthCookieName,
+  getTabSessionId,
+  authCookieOptions,
 };

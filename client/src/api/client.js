@@ -5,22 +5,33 @@
 import axios from 'axios';
 import toast from 'react-hot-toast';
 import { translateUiText } from '../utils/LanguageContext';
+import { getTabSessionHeaders } from '../utils/tabSession';
 
-export const API_ROOT = (import.meta.env.VITE_API_URL || import.meta.env.VITE_API_BASE_URL || 'http://localhost:3001').replace(/\/+$/, '');
-export const API_BASE = `${API_ROOT}/api/v1`;
-
-export function getStoredAuthToken() {
+function resolveApiRoot() {
+  const configured = import.meta.env.VITE_API_URL || import.meta.env.VITE_API_BASE_URL;
+  if (!configured) {
+    const host = typeof window !== 'undefined' ? window.location.hostname : 'localhost';
+    return `http://${host}:3001`;
+  }
   try {
-    const rawToken = sessionStorage.getItem('clinic_token') ?? localStorage.getItem('clinic_token');
-    return JSON.parse(rawToken ?? 'null');
+    const parsed = new URL(configured);
+    const pageHost = typeof window !== 'undefined' ? window.location.hostname : '';
+    if (['localhost', '127.0.0.1'].includes(pageHost) && ['localhost', '127.0.0.1'].includes(parsed.hostname)) {
+      parsed.hostname = pageHost;
+    }
+    return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
   } catch {
-    return null;
+    return configured.replace(/\/+$/, '');
   }
 }
+
+export const API_ROOT = resolveApiRoot();
+export const API_BASE = `${API_ROOT}/api/v1`;
 
 const client = axios.create({
   baseURL: API_BASE,
   timeout: 20_000,
+  withCredentials: true,
   headers: {
     'Content-Type': 'application/json',
     Accept: 'application/json',
@@ -28,7 +39,9 @@ const client = axios.create({
 });
 
 client.interceptors.request.use(
-  (config) => {
+  async (config) => {
+    config.headers = config.headers || {};
+    Object.assign(config.headers, await getTabSessionHeaders());
     if (typeof FormData !== 'undefined' && config.data instanceof FormData) {
       if (typeof config.headers?.delete === 'function') config.headers.delete('Content-Type');
       else if (config.headers) {
@@ -36,14 +49,6 @@ client.interceptors.request.use(
           if (key.toLowerCase() === 'content-type') delete config.headers[key];
         }
       }
-    }
-    try {
-      const token = getStoredAuthToken();
-      if (token) {
-        config.headers.Authorization = `Bearer ${token}`;
-      }
-    } catch {
-      /* Malformed localStorage value */
     }
     return config;
   },
@@ -61,8 +66,18 @@ client.interceptors.response.use(
       error.response.data.message = translateUiText(message);
     }
 
+    // TRIAGE_LOCKED is handled by the page that knows whether the user tried to
+    // open, save, or enter a consultation. Avoid a duplicate generic English
+    // toast that races the contextual Arabic/English message from that page.
+    if (status === 409 && error?.response?.data?.code === 'TRIAGE_LOCKED') {
+      return Promise.reject(error);
+    }
+
     if (!error.response) {
-      toast.error(translateUiText('Unable to connect to the server. Please check your connection.'));
+      toast.error(translateUiText('Unable to connect to the server. Please check your connection.'), {
+        id: 'api-network-error',
+        duration: 4000,
+      });
       return Promise.reject(error);
     }
 
@@ -72,15 +87,9 @@ client.interceptors.response.use(
         if (!redirecting401 && !publicPaths.includes(window.location.pathname)) {
           redirecting401 = true;
           toast.error(translateUiText('Session expired. Please sign in again.'));
-          localStorage.removeItem('clinic_token');
-          localStorage.removeItem('clinic_user');
-          localStorage.removeItem('clinic_tenant');
-          sessionStorage.removeItem('clinic_token');
-          sessionStorage.removeItem('clinic_user');
-          sessionStorage.removeItem('clinic_tenant');
+          window.dispatchEvent(new Event('clinic:session-expired'));
           setTimeout(() => {
             redirecting401 = false;
-            window.location.href = '/login';
           }, 1200);
         }
         break;
@@ -94,7 +103,9 @@ client.interceptors.response.use(
         toast.error(translateUiText(message ?? 'Access denied.'));
         break;
 
+      case 400:
       case 404:
+      case 409:
       case 422:
         break;
 

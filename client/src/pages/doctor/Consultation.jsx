@@ -33,14 +33,16 @@ class ConsultationErrorBoundary extends React.Component {
             ? 'حدث خطأ أثناء عرض بيانات الزيارة. لم يتم حفظ أي تغييرات غير مؤكدة. أعد تحميل الصفحة، وإذا استمرت المشكلة أرسل رسالة الخطأ من Console للدعم.'
             : 'An error occurred while displaying this visit. Unconfirmed changes were not saved. Reload the page; if the problem continues, send support the error shown in the browser console.'}
         </p>
-        <details className="mt-4 text-left" dir="ltr">
-          <summary className="cursor-pointer text-xs font-semibold text-slate-500">
-            {isArabic ? 'تفاصيل الخطأ للمطور' : 'Developer error details'}
-          </summary>
-          <pre className="mt-2 max-h-32 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-slate-100 p-3 text-xs text-rose-700 dark:bg-slate-950 dark:text-rose-300">
-            {this.state.errorMessage}
-          </pre>
-        </details>
+        {import.meta.env.DEV && (
+          <details className="mt-4 text-left" dir="ltr">
+            <summary className="cursor-pointer text-xs font-semibold text-slate-500">
+              {isArabic ? 'تفاصيل الخطأ للمطور' : 'Developer error details'}
+            </summary>
+            <pre className="mt-2 max-h-32 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-slate-100 p-3 text-xs text-rose-700 dark:bg-slate-950 dark:text-rose-300">
+              {this.state.errorMessage}
+            </pre>
+          </details>
+        )}
         <div className="mt-5 flex justify-center gap-2">
           <button
             type="button"

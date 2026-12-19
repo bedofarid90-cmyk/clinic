@@ -3,10 +3,12 @@
  * @description Accessible modal dialog with backdrop, keyboard close, and portal rendering.
  */
 
-import React, { useEffect, useCallback } from 'react';
+import React, { useEffect, useCallback, useId } from 'react';
 import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
 import { cn } from '../../utils/cn';
+
+let openModalCount = 0;
 
 const sizeClasses = {
   sm:   'max-w-md',
@@ -25,19 +27,23 @@ const sizeClasses = {
  * @param {boolean} [props.closeOnBackdrop=true]
  */
 export function Modal({ isOpen, onClose, title, size = 'md', closeOnBackdrop = true, className, children }) {
+  const titleId = useId();
   // Close on Escape key
   const handleKeyDown = useCallback((e) => {
     if (e.key === 'Escape') onClose();
   }, [onClose]);
 
   useEffect(() => {
-    if (isOpen) {
-      document.addEventListener('keydown', handleKeyDown);
-      document.body.style.overflow = 'hidden';
-    }
+    if (!isOpen) return undefined;
+    openModalCount += 1;
+    document.addEventListener('keydown', handleKeyDown);
+    document.body.style.overflow = 'hidden';
     return () => {
       document.removeEventListener('keydown', handleKeyDown);
-      document.body.style.overflow = '';
+      openModalCount = Math.max(0, openModalCount - 1);
+      if (openModalCount === 0) {
+        document.body.style.overflow = '';
+      }
     };
   }, [isOpen, handleKeyDown]);
 
@@ -61,12 +67,12 @@ export function Modal({ isOpen, onClose, title, size = 'md', closeOnBackdrop = t
         )}
         role="dialog"
         aria-modal="true"
-        aria-labelledby={title ? 'modal-title' : undefined}
+        aria-labelledby={title ? titleId : undefined}
       >
         {/* Header */}
         {title && (
           <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 dark:border-slate-700 shrink-0">
-            <h2 id="modal-title" className="text-lg font-semibold text-slate-900 dark:text-slate-100">
+            <h2 id={titleId} className="text-lg font-semibold text-slate-900 dark:text-slate-100">
               {title}
             </h2>
             <button

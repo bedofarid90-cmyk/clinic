@@ -15,8 +15,8 @@ const PatientReportPrint = forwardRef(function PatientReportPrint(
       <div ref={ref} style={{ position: 'relative', width: pageSize === 'A4' ? '210mm' : '148mm', height: pageSize === 'A4' ? '297mm' : '210mm', margin: 0, overflow: 'hidden', color: '#142b66', background: '#fff', fontFamily: 'var(--font-sans), Arial, sans-serif', direction: rtl ? 'rtl' : 'ltr' }}>
         <img src={templateUrl} alt="" style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'fill' }} />
         {logoUrl && <img src={logoUrl} alt={clinic?.name || ''} style={{ position: 'absolute', top: '3%', left: '40%', width: '20%', height: '14%', objectFit: 'contain' }} />}
-        <span style={{ position: 'absolute', top: `${namePosition.y}%`, left: `${namePosition.x}%`, transform: 'translateY(-50%)', width: `${namePosition.width}%`, overflow: 'hidden', whiteSpace: 'nowrap', fontSize: '13pt', fontWeight: 700, textAlign: rtl ? 'right' : 'left' }}>{patient?.full_name || ''}</span>
-        <span style={{ position: 'absolute', top: `${datePosition.y}%`, left: `${datePosition.x}%`, transform: 'translateY(-50%)', width: `${datePosition.width}%`, overflow: 'hidden', whiteSpace: 'nowrap', fontSize: '13pt', fontWeight: 700, textAlign: rtl ? 'left' : 'right' }}>{today}</span>
+        {templateLayout?.patient_name?.visible !== false && <span style={{ position: 'absolute', top: `${namePosition.y}%`, left: `${namePosition.x}%`, transform: 'translateY(-50%)', width: `${namePosition.width}%`, overflow: 'hidden', whiteSpace: 'nowrap', fontSize: '13pt', fontWeight: 700, textAlign: rtl ? 'right' : 'left' }}>{patient?.full_name || ''}</span>}
+        {templateLayout?.date?.visible !== false && <span style={{ position: 'absolute', top: `${datePosition.y}%`, left: `${datePosition.x}%`, transform: 'translateY(-50%)', width: `${datePosition.width}%`, overflow: 'hidden', whiteSpace: 'nowrap', fontSize: '13pt', fontWeight: 700, textAlign: rtl ? 'left' : 'right' }}>{today}</span>}
         <style>{`@media print { @page { size: ${pageSize} portrait; margin: 0; } body { -webkit-print-color-adjust: exact; print-color-adjust: exact; } }`}</style>
       </div>
     );
@@ -35,10 +35,8 @@ const PatientReportPrint = forwardRef(function PatientReportPrint(
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '5px 18px', padding: 10, marginBottom: 16, background: '#f4f7f8', borderRadius: 5 }}>
         <div><strong>اسم المريضة:</strong> {patient?.full_name || '—'}</div>
         <div><strong>التاريخ:</strong> {today}</div>
-        <div><strong>رقم الملف:</strong> {patient?.patient_code || '—'}</div>
         <div><strong>العمر:</strong> {patient?.age ?? '—'}</div>
         <div><strong>الهاتف:</strong> {patient?.phone || '—'}</div>
-        <div><strong>فصيلة الدم:</strong> {patient?.blood_type || '—'}</div>
       </div>
 
       <h3 style={{ fontSize: '12pt', borderBottom: '1px solid #d8e0e5', paddingBottom: 5 }}>سجل الزيارات</h3>
@@ -49,6 +47,7 @@ const PatientReportPrint = forwardRef(function PatientReportPrint(
             <span>{visit.doctor_name || doctor || 'غير مسجل'}</span>
           </div>
           {visit.chief_complaint && <p style={{ margin: '5px 0 0' }}><strong>الشكوى الرئيسية:</strong> {visit.chief_complaint}</p>}
+          {visit.lab_results?.['Blood Group'] && <p style={{ margin: '5px 0 0' }}><strong>فصيلة الدم:</strong> {visit.lab_results['Blood Group']}</p>}
           {visit.diagnosis && <p style={{ margin: '5px 0 0' }}><strong>التشخيص:</strong> {visit.diagnosis}</p>}
           {visit.clinical_notes && <p style={{ margin: '5px 0 0', whiteSpace: 'pre-wrap' }}><strong>ملاحظات الطبيب:</strong> {visit.clinical_notes}</p>}
           {visit.prescriptions?.length > 0 && <div style={{ marginTop: 5 }}><strong>الأدوية الموصوفة:</strong> {visit.prescriptions.flatMap((rx) => rx.items || []).map((item) => item.drug_name).filter(Boolean).join('، ')}</div>}

@@ -50,7 +50,11 @@ IF NOT EXIST ".env" (
     echo [OK] Created server\.env - Please edit it and set JWT_SECRET!
 )
 
-call npm install
+IF EXIST "package-lock.json" (
+    call npm ci
+) ELSE (
+    call npm install
+)
 IF %ERRORLEVEL% NEQ 0 (
     echo [ERROR] npm install failed for server!
     pause
@@ -60,7 +64,11 @@ IF %ERRORLEVEL% NEQ 0 (
 echo.
 echo [SERVER] Installing client dependencies...
 cd /d "%~dp0client"
-call npm install
+IF EXIST "package-lock.json" (
+    call npm ci
+) ELSE (
+    call npm install
+)
 IF %ERRORLEVEL% NEQ 0 (
     echo [ERROR] npm install failed for client!
     pause
@@ -73,7 +81,7 @@ echo  SERVER INSTALLATION COMPLETE!
 echo ======================================================
 echo.
 echo NEXT STEPS:
-echo  1. Edit server\.env and change JWT_SECRET to a random string
+echo  1. Edit server\.env: set a unique JWT_SECRET (32+ chars), NODE_ENV=production, and COOKIE_SECURE=false if using plain HTTP on LAN
 echo  2. Run: start-server.bat  (to start the API server)
 echo  3. Run: start-client.bat  (to start the web UI on this machine)
 echo  4. Find your IP with: ipconfig
@@ -91,15 +99,25 @@ REM ─────────────────────────�
 REM ─────────────────────────────────────────────
 echo.
 set /p SERVER_IP="Enter the server IP address (e.g. 192.168.1.100): "
+echo %SERVER_IP%| findstr /R "^[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*$" >nul
+IF %ERRORLEVEL% NEQ 0 (
+    echo [ERROR] Invalid IPv4 address: %SERVER_IP%
+    pause
+    exit /b 1
+)
 
 echo.
 echo [CLIENT] Installing client dependencies...
 cd /d "%~dp0client"
 
-REM Create .env for client pointing to server
-echo VITE_API_URL=http://%SERVER_IP%:3001 > .env
+REM Create .env for client pointing to server (no trailing space before redirect)
+> .env echo VITE_API_URL=http://%SERVER_IP%:3001
 
-call npm install
+IF EXIST "package-lock.json" (
+    call npm ci
+) ELSE (
+    call npm install
+)
 IF %ERRORLEVEL% NEQ 0 (
     echo [ERROR] npm install failed!
     pause

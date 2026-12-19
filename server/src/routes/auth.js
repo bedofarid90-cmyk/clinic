@@ -7,15 +7,25 @@
  */
 
 const express = require('express');
+const crypto  = require('crypto');
+const jwt     = require('jsonwebtoken');
 const bcrypt  = require('bcryptjs');
 const { getDb } = require('../database/db');
-const { signToken, authenticateToken, auditLog } = require('../middleware/auth');
+const { signToken, authenticateToken, auditLog, getAuthCookie, getAuthCookieName, authCookieOptions } = require('../middleware/auth');
 const { createValidationError } = require('../middleware/errorHandler');
 const { createRateLimit } = require('../middleware/rateLimit');
 const { parseFeatures } = require('../utils/clinicFeatures');
 
 const router = express.Router();
 const loginRateLimit = createRateLimit({ windowMs: 15 * 60 * 1000, max: 8, message: 'Too many login attempts. Try again in 15 minutes.' });
+
+let dummyHashPromise = null;
+function getDummyPasswordHash() {
+  if (!dummyHashPromise) {
+    dummyHashPromise = bcrypt.hash(crypto.randomBytes(24).toString('hex'), 12);
+  }
+  return dummyHashPromise;
+}
 
 // ---------------------------------------------------------------------------
 // POST /api/v1/auth/login
@@ -27,7 +37,7 @@ router.post('/login', loginRateLimit, async (req, res, next) => {
     if (!username || typeof username !== 'string' || !username.trim()) {
       return next(createValidationError('Username or email is required.'));
     }
-    if (!password || typeof password !== 'string') {
+    if (!password || typeof password !== 'string' || password.length > 128) {
       return next(createValidationError('Password is required.'));
     }
 
@@ -63,16 +73,17 @@ router.post('/login', loginRateLimit, async (req, res, next) => {
     }
 
     if (!user) {
+      await bcrypt.compare(password, await getDummyPasswordHash());
       return res.status(401).json({ status: 'error', message: 'Invalid credentials.' });
-    }
-
-    if (!user.is_active) {
-      return res.status(403).json({ status: 'error', message: 'Account is deactivated. Contact your clinic administrator.' });
     }
 
     const passwordMatch = await bcrypt.compare(password, user.password_hash);
     if (!passwordMatch) {
       return res.status(401).json({ status: 'error', message: 'Invalid credentials.' });
+    }
+
+    if (!user.is_active) {
+      return res.status(403).json({ status: 'error', message: 'Account is deactivated. Contact your clinic administrator.' });
     }
 
     let clinic = null;
@@ -83,6 +94,7 @@ router.post('/login', loginRateLimit, async (req, res, next) => {
                default_consultation_fee, default_followup_fee, default_ultrasound_fee,
                currency, timezone, plan_id, subscription_status,
                enabled_features_json,
+               (SELECT feature_flags_json FROM subscription_plans WHERE id = clinics.plan_id) AS plan_feature_flags_json,
                trial_ends_at, current_period_end, max_users, max_patients, max_storage_mb, is_active
         FROM clinics WHERE id = ?
       `).get(user.clinic_id);
@@ -94,8 +106,10 @@ router.post('/login', loginRateLimit, async (req, res, next) => {
           message: 'This clinic account is suspended or inactive.',
         });
       }
-      clinic.enabled_features = parseFeatures(clinic.enabled_features_json);
+      clinic.plan_features = parseFeatures(clinic.plan_feature_flags_json);
+      clinic.enabled_features = parseFeatures(clinic.enabled_features_json).filter((feature) => clinic.plan_features.includes(feature));
       delete clinic.enabled_features_json;
+      delete clinic.plan_feature_flags_json;
     }
 
     const payload = {
@@ -109,6 +123,8 @@ router.post('/login', loginRateLimit, async (req, res, next) => {
     };
 
     const token = signToken(payload);
+    const tokenExpiry = jwtExpirySeconds();
+    res.cookie(getAuthCookieName(req), token, { ...authCookieOptions(), maxAge: tokenExpiry * 1000 });
 
     auditLog({
       clinicId: user.clinic_id || null,
@@ -123,7 +139,6 @@ router.post('/login', loginRateLimit, async (req, res, next) => {
     return res.status(200).json({
       status: 'success',
       data: {
-        token,
         user: payload,
         clinic,
       },
@@ -136,19 +151,38 @@ router.post('/login', loginRateLimit, async (req, res, next) => {
 // ---------------------------------------------------------------------------
 // POST /api/v1/auth/logout
 // ---------------------------------------------------------------------------
-router.post('/logout', authenticateToken, (req, res, next) => {
+router.post('/logout', (req, res, next) => {
   try {
-    getDb().prepare("UPDATE auth_sessions SET revoked_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE jti = ? AND revoked_at IS NULL").run(req.authJti);
-    auditLog({
-      clinicId: req.clinicId,
-      userId: req.user.id,
-      action: 'LOGOUT',
-      entityType: 'users',
-      entityId: req.user.id,
-      details: 'User logged out',
-      ipAddress: req.ip,
-    });
+    let token = null;
+    const authHeader = req.headers['authorization'];
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+      token = authHeader.slice(7).trim();
+    } else {
+      token = getAuthCookie(req);
+    }
 
+    if (token && process.env.JWT_SECRET) {
+      try {
+        const decoded = jwt.verify(token, process.env.JWT_SECRET, { algorithms: ['HS256'] });
+        if (decoded?.jti && decoded?.id) {
+          getDb().prepare("UPDATE auth_sessions SET revoked_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE jti = ? AND user_id = ? AND revoked_at IS NULL")
+            .run(decoded.jti, decoded.id);
+          auditLog({
+            clinicId: decoded.clinic_id || null,
+            userId: decoded.id,
+            action: 'LOGOUT',
+            entityType: 'users',
+            entityId: decoded.id,
+            details: 'User logged out',
+            ipAddress: req.ip,
+          });
+        }
+      } catch {
+        // Ignore invalid/expired tokens during logout so the cookie is still cleared.
+      }
+    }
+
+    res.clearCookie(getAuthCookieName(req), authCookieOptions());
     return res.status(200).json({
       status: 'success',
       message: 'Logged out successfully.',
@@ -157,6 +191,14 @@ router.post('/logout', authenticateToken, (req, res, next) => {
     return next(err);
   }
 });
+
+function jwtExpirySeconds() {
+  const configured = process.env.JWT_EXPIRY || '24h';
+  const match = String(configured).match(/^(\d+)(s|m|h|d)$/i);
+  if (!match) return 24 * 60 * 60;
+  const multipliers = { s: 1, m: 60, h: 3600, d: 86400 };
+  return Number(match[1]) * multipliers[match[2].toLowerCase()];
+}
 
 // ---------------------------------------------------------------------------
 // GET /api/v1/auth/me
@@ -180,12 +222,15 @@ router.get('/me', authenticateToken, (req, res, next) => {
                prescription_header, prescription_footer,
                default_consultation_fee, default_followup_fee, default_ultrasound_fee,
                currency, timezone, enabled_features_json, plan_id, subscription_status,
+               (SELECT feature_flags_json FROM subscription_plans WHERE id = clinics.plan_id) AS plan_feature_flags_json,
                trial_ends_at, current_period_end, max_users, max_patients, max_storage_mb, is_active
         FROM clinics WHERE id = ?
       `).get(user.clinic_id);
       if (clinic) {
-        clinic.enabled_features = parseFeatures(clinic.enabled_features_json);
+        clinic.plan_features = parseFeatures(clinic.plan_feature_flags_json);
+        clinic.enabled_features = parseFeatures(clinic.enabled_features_json).filter((feature) => clinic.plan_features.includes(feature));
         delete clinic.enabled_features_json;
+        delete clinic.plan_feature_flags_json;
       }
     }
 

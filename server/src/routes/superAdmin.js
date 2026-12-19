@@ -6,12 +6,106 @@
  */
 
 const express = require('express');
-const { param } = require('express-validator');
+const { param, validationResult } = require('express-validator');
 const { getDb } = require('../database/db');
 const { authenticateToken, requireRole, auditLog } = require('../middleware/auth');
+const { CLINIC_FEATURES, normalizeFeatures } = require('../utils/clinicFeatures');
 
 const router = express.Router();
 router.use(authenticateToken, requireRole('super_admin'));
+
+function parsePlanFeatures(raw) {
+  if (Array.isArray(raw)) raw = JSON.stringify(raw);
+  if (typeof raw !== 'string' || raw.length > 8000) return null;
+  try {
+    const value = JSON.parse(raw);
+    if (!Array.isArray(value) || value.length > 25 || value.some((item) => typeof item !== 'string' || !item.trim() || item.length > 250)) return null;
+    return JSON.stringify(value.map((item) => item.trim()));
+  } catch { return null; }
+}
+
+function parsePlanFeatureFlags(raw) {
+  if (raw === undefined || raw === null) return JSON.stringify(CLINIC_FEATURES);
+  if (typeof raw === 'string') {
+    try { raw = JSON.parse(raw); } catch { return null; }
+  }
+  const normalized = normalizeFeatures(raw);
+  return Array.isArray(normalized) ? JSON.stringify(normalized) : null;
+}
+
+function validatePlan(body, isCreate) {
+  const id = String(body.id || '').trim().toLowerCase();
+  const name = String(body.name || '').trim();
+  const price = Number(body.price_monthly);
+  const maxUsers = Number(body.max_users);
+  const maxPatients = Number(body.max_patients);
+  const maxStorage = Number(body.max_storage_mb);
+  const currency = String(body.currency || 'EGP').trim().toUpperCase();
+  const features = parsePlanFeatures(body.features ?? body.features_json);
+  const featureFlags = parsePlanFeatureFlags(body.feature_flags ?? body.feature_flags_json);
+  if ((isCreate && !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(id)) || id.length > 40 || !name || name.length > 100 ||
+      !Number.isFinite(price) || price < 0 || price > 100000000 || !/^[A-Z]{3}$/.test(currency) ||
+      !Number.isInteger(maxUsers) || maxUsers < 1 || maxUsers > 10000 || !Number.isInteger(maxPatients) || maxPatients < 1 || maxPatients > 10000000 ||
+      !Number.isInteger(maxStorage) || maxStorage < 1 || maxStorage > 10000000 || !features || !featureFlags ||
+      (body.is_active !== undefined && ![true, false, 0, 1].includes(body.is_active))) return null;
+  return { id, name, price_monthly: price, currency, max_users: maxUsers, max_patients: maxPatients, max_storage_mb: maxStorage, features_json: features, feature_flags_json: featureFlags, is_active: body.is_active === undefined ? 1 : Number(body.is_active) };
+}
+
+router.get('/plans', (req, res, next) => {
+  try {
+    const plans = getDb().prepare(`SELECT sp.*, (SELECT COUNT(*) FROM clinics c WHERE c.plan_id = sp.id) AS clinics_count
+      FROM subscription_plans sp ORDER BY sp.price_monthly ASC, sp.id ASC`).all()
+      .map((plan) => {
+        try { return { ...plan, is_active: Boolean(plan.is_active), features: JSON.parse(plan.features_json || '[]'), feature_flags: JSON.parse(plan.feature_flags_json || '[]') }; }
+        catch { return { ...plan, is_active: Boolean(plan.is_active), features: [], feature_flags: [] }; }
+      });
+    res.json({ success: true, data: plans });
+  } catch (err) { next(err); }
+});
+
+router.post('/plans', (req, res, next) => {
+  try {
+    const plan = validatePlan(req.body, true);
+    if (!plan) return res.status(400).json({ success: false, message: 'Provide a valid plan code, name, price, currency, positive quotas, feature list, and active state.' });
+    const db = getDb();
+    db.prepare(`INSERT INTO subscription_plans (id, name, price_monthly, currency, max_users, max_patients, max_storage_mb, features_json, feature_flags_json, is_active)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(plan.id, plan.name, plan.price_monthly, plan.currency, plan.max_users, plan.max_patients, plan.max_storage_mb, plan.features_json, plan.feature_flags_json, plan.is_active);
+    auditLog({ userId: req.user.id, action: 'CREATE_SUBSCRIPTION_PLAN', entityType: 'subscription_plan', details: JSON.stringify({ plan_id: plan.id }), ipAddress: req.ip });
+    res.status(201).json({ success: true, data: db.prepare('SELECT * FROM subscription_plans WHERE id = ?').get(plan.id) });
+  } catch (err) {
+    if (err.code === 'SQLITE_CONSTRAINT_PRIMARYKEY' || err.code === 'SQLITE_CONSTRAINT_UNIQUE') return res.status(409).json({ success: false, message: 'A subscription plan with this code already exists.' });
+    next(err);
+  }
+});
+
+router.put('/plans/:id', (req, res, next) => {
+  try {
+    if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(req.params.id)) return res.status(400).json({ success: false, message: 'Invalid subscription plan code.' });
+    const db = getDb();
+    const current = db.prepare('SELECT * FROM subscription_plans WHERE id = ?').get(req.params.id);
+    if (!current) return res.status(404).json({ success: false, message: 'Subscription plan not found.' });
+    const merged = validatePlan({
+      id: current.id, name: req.body.name ?? current.name, price_monthly: req.body.price_monthly ?? current.price_monthly,
+      currency: req.body.currency ?? current.currency, max_users: req.body.max_users ?? current.max_users,
+      max_patients: req.body.max_patients ?? current.max_patients, max_storage_mb: req.body.max_storage_mb ?? current.max_storage_mb,
+      features_json: req.body.features ?? req.body.features_json ?? current.features_json,
+      feature_flags_json: req.body.feature_flags ?? req.body.feature_flags_json ?? current.feature_flags_json,
+      is_active: req.body.is_active === undefined ? Boolean(current.is_active) : req.body.is_active,
+    }, false);
+    if (!merged) return res.status(400).json({ success: false, message: 'Plan fields are invalid. Check the name, price, currency, positive whole-number quotas, included features and feature dependencies.' });
+    if (current.is_active && !merged.is_active && db.prepare('SELECT COUNT(*) AS count FROM subscription_plans WHERE is_active = 1').get().count <= 1) {
+      return res.status(422).json({ success: false, message: 'At least one subscription plan must remain active.' });
+    }
+    db.transaction(() => {
+      db.prepare(`UPDATE subscription_plans SET name = ?, price_monthly = ?, currency = ?, max_users = ?, max_patients = ?, max_storage_mb = ?, features_json = ?, feature_flags_json = ?, is_active = ? WHERE id = ?`)
+        .run(merged.name, merged.price_monthly, merged.currency, merged.max_users, merged.max_patients, merged.max_storage_mb, merged.features_json, merged.feature_flags_json, merged.is_active, current.id);
+      db.prepare(`UPDATE clinics SET max_users = ?, max_patients = ?, max_storage_mb = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE plan_id = ?`)
+        .run(merged.max_users, merged.max_patients, merged.max_storage_mb, current.id);
+    })();
+    auditLog({ userId: req.user.id, action: 'UPDATE_SUBSCRIPTION_PLAN', entityType: 'subscription_plan', details: JSON.stringify({ plan_id: current.id }), ipAddress: req.ip });
+    res.json({ success: true, data: db.prepare('SELECT * FROM subscription_plans WHERE id = ?').get(current.id) });
+  } catch (err) { next(err); }
+});
 
 router.get('/updates', (req, res, next) => {
   try {
@@ -132,11 +226,19 @@ router.get('/clinics', (req, res, next) => {
  */
 router.patch('/clinics/:id', [param('id').isInt().toInt()], (req, res, next) => {
   try {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) return res.status(400).json({ success: false, errors: errors.array() });
     const db = getDb();
     const clinic = db.prepare('SELECT * FROM clinics WHERE id = ?').get(req.params.id);
     if (!clinic) return res.status(404).json({ success: false, message: 'Clinic not found.' });
 
-    const { plan_id, subscription_status, is_active, extend_days, mark_paid } = req.body;
+    const { plan_id, subscription_status, is_active, extend_days, mark_paid, enabled_features } = req.body;
+    let enabledFeaturesJson = null;
+    if (enabled_features !== undefined) {
+      const normalized = normalizeFeatures(enabled_features);
+      if (!Array.isArray(normalized)) return res.status(400).json({ success: false, message: normalized?.error || 'enabled_features must be a valid list of clinic features.' });
+      enabledFeaturesJson = JSON.stringify(normalized);
+    }
     if (subscription_status !== undefined && !['active', 'past_due', 'suspended', 'cancelled', 'trialing'].includes(subscription_status)) {
       return res.status(400).json({ success: false, message: 'Invalid subscription status.' });
     }
@@ -146,10 +248,12 @@ router.patch('/clinics/:id', [param('id').isInt().toInt()], (req, res, next) => 
     if (mark_paid !== undefined && typeof mark_paid !== 'boolean') {
       return res.status(400).json({ success: false, message: 'mark_paid must be a boolean.' });
     }
-    if (extend_days !== undefined && (!Number.isInteger(Number(extend_days)) || Number(extend_days) < 1 || Number(extend_days) > 365)) {
+    if (extend_days !== undefined && (typeof extend_days === 'boolean' || !Number.isInteger(Number(extend_days)) || Number(extend_days) < 1 || Number(extend_days) > 365)) {
       return res.status(400).json({ success: false, message: 'extend_days must be between 1 and 365.' });
     }
-    if (subscription_status === 'active' && clinic.subscription_status !== 'active' && mark_paid !== true && !plan_id) {
+
+    const planChanged = Boolean(plan_id && plan_id !== clinic.plan_id);
+    if (subscription_status === 'active' && clinic.subscription_status !== 'active' && mark_paid !== true && !planChanged) {
       return res.status(400).json({ success: false, message: 'Confirm the offline subscription payment before activating this clinic.' });
     }
     if (extend_days !== undefined && (clinic.subscription_status !== 'active' || !clinic.is_active)) {
@@ -169,9 +273,8 @@ router.patch('/clinics/:id', [param('id').isInt().toInt()], (req, res, next) => 
       maxStorageMb = paymentPlan.max_storage_mb;
     }
 
-    const planChanged = Boolean(plan_id && plan_id !== clinic.plan_id);
     const isRenewal = extend_days !== undefined && Number(extend_days) > 0;
-    const recordPayment = mark_paid === true || planChanged || isRenewal;
+    const recordPayment = mark_paid === true || planChanged;
     const paidAt = recordPayment ? new Date() : null;
     if (recordPayment && !paymentPlan) {
       paymentPlan = db.prepare('SELECT * FROM subscription_plans WHERE id = ? AND is_active = 1').get(clinic.plan_id);
@@ -199,7 +302,8 @@ router.patch('/clinics/:id', [param('id').isInt().toInt()], (req, res, next) => 
         trial_ends_at = CASE WHEN ? = 1 THEN NULL ELSE trial_ends_at END,
         max_users = ?,
         max_patients = ?,
-        max_storage_mb = ?
+        max_storage_mb = ?,
+        enabled_features_json = COALESCE(?, enabled_features_json)
       WHERE id = ?
     `);
 
@@ -213,6 +317,7 @@ router.patch('/clinics/:id', [param('id').isInt().toInt()], (req, res, next) => 
         maxUsers,
         maxPatients,
         maxStorageMb,
+        enabledFeaturesJson,
         req.params.id
       );
 
@@ -244,7 +349,7 @@ router.patch('/clinics/:id', [param('id').isInt().toInt()], (req, res, next) => 
       action: 'SUPER_ADMIN_UPDATE_CLINIC',
       entityType: 'clinics',
       entityId: clinic.id,
-      details: JSON.stringify({ plan_id, subscription_status, is_active, extend_days, payment_recorded: recordPayment, payment_amount: paymentPlan?.price_monthly || null }),
+      details: JSON.stringify({ plan_id, subscription_status, is_active, extend_days, enabled_features: enabled_features === undefined ? undefined : JSON.parse(enabledFeaturesJson), payment_recorded: recordPayment, payment_amount: paymentPlan?.price_monthly || null }),
       ipAddress: req.ip,
     });
 

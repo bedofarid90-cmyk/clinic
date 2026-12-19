@@ -129,7 +129,7 @@ function main() {
       const lmpDate = hasTriage ? addDays(date, -95 - (i % 45)) : null;
       const edd = lmpDate ? addDays(lmpDate, 280) : null;
       const labResults = hasCompleteTriage && i % 2 === 0
-        ? { HB: `${11 + (i % 4) / 10} g/dL — demo`, TSH: `${1 + (i % 5) / 2} mIU/L — demo`, RBS: `${85 + i % 35} mg/dL — demo`, RH: i % 3 ? 'Positive — demo' : 'Negative — demo' }
+        ? { Hb: `${11 + (i % 4) / 10} g/dL — demo`, TSH: `${1 + (i % 5) / 2} mIU/L — demo`, RBG: `${85 + i % 35} mg/dL — demo`, RH: i % 3 ? 'Positive — demo' : 'Negative — demo' }
         : {};
       const otherResults = hasCompleteTriage && i % 5 === 0 ? 'تحليل تجريبي: النتيجة للعرض فقط' : null;
       const visitResult = insertVisit.run(ids.clinicId, appointmentId, patientId, date, status, visitTime,

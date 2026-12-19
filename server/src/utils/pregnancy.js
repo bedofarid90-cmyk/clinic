@@ -1,66 +1,70 @@
+'use strict';
+
 /**
  * @file pregnancy.js
  * @description Obstetric calculation utilities for the Ob/Gyn Clinic Management System.
- * Provides functions to calculate Estimated Date of Delivery (EDD) and
- * Gestational Age based on Last Menstrual Period (LMP) or early ultrasound dating.
- * 
+ * Uses strict YYYY-MM-DD calendar validation and UTC day math to avoid DST off-by-one drift.
+ *
  * Standard References:
  * - EDD by LMP: Naegele's Rule (LMP + 280 days = 40 weeks)
  * - Gestational Age: Counted from first day of LMP
+ * - Trimesters (ACOG): 1st (0–13w), 2nd (14–27w), 3rd (28w+)
  */
 
-const dayjs = require('dayjs');
+const MS_PER_DAY = 86400_000;
+const MONTH_NAMES = [
+  'January', 'February', 'March', 'April', 'May', 'June',
+  'July', 'August', 'September', 'October', 'November', 'December',
+];
 
-/**
- * Calculates the Estimated Date of Delivery (EDD) using Naegele's Rule.
- * EDD = LMP + 280 days (40 weeks)
- * 
- * @param {string|Date} lmpDate - The first day of the Last Menstrual Period (LMP)
- * @returns {{ edd: string, eddFormatted: string } | null} EDD as ISO string and human-readable format, or null if invalid
- * 
- * @example
- * calculateEDD('2026-01-15')
- * // Returns { edd: '2026-10-22', eddFormatted: 'October 22, 2026' }
- */
+function parseUtcDate(value) {
+  if (!value) return null;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return null;
+    const ms = Date.parse(`${trimmed}T00:00:00Z`);
+    if (!Number.isFinite(ms)) return null;
+    const d = new Date(ms);
+    return d.toISOString().slice(0, 10) === trimmed ? d : null;
+  }
+  if (value instanceof Date && Number.isFinite(value.getTime())) {
+    return new Date(Date.UTC(value.getUTCFullYear(), value.getUTCMonth(), value.getUTCDate()));
+  }
+  return null;
+}
+
+function formatIsoUtc(date) {
+  return date.toISOString().slice(0, 10);
+}
+
+function formatLongUtc(date) {
+  return `${MONTH_NAMES[date.getUTCMonth()]} ${date.getUTCDate()}, ${date.getUTCFullYear()}`;
+}
+
+function addUtcDays(date, days) {
+  return new Date(date.getTime() + (days * MS_PER_DAY));
+}
+
 function calculateEDD(lmpDate) {
-  if (!lmpDate) return null;
+  const lmp = parseUtcDate(lmpDate);
+  if (!lmp) return null;
 
-  const lmp = dayjs(lmpDate);
-  if (!lmp.isValid()) return null;
-
-  const edd = lmp.add(280, 'day');
-
+  const edd = addUtcDays(lmp, 280);
   return {
-    edd: edd.format('YYYY-MM-DD'),
-    eddFormatted: edd.format('MMMM D, YYYY'),
+    edd: formatIsoUtc(edd),
+    eddFormatted: formatLongUtc(edd),
   };
 }
 
-/**
- * Calculates the current gestational age from LMP.
- * Gestational age is measured from the first day of the LMP.
- * 
- * @param {string|Date} lmpDate - The first day of the Last Menstrual Period
- * @param {string|Date} [referenceDate] - The date to calculate GA against (defaults to today)
- * @returns {{ weeks: number, days: number, totalDays: number, formatted: string } | null} Gestational age breakdown or null if invalid
- * 
- * @example
- * calculateGestationalAge('2026-07-01')
- * // Returns { weeks: 14, days: 3, totalDays: 101, formatted: '14 weeks + 3 days' }
- */
 function calculateGestationalAge(lmpDate, referenceDate = null) {
-  if (!lmpDate) return null;
+  const lmp = parseUtcDate(lmpDate);
+  if (!lmp) return null;
 
-  const lmp = dayjs(lmpDate);
-  if (!lmp.isValid()) return null;
+  const ref = referenceDate ? parseUtcDate(referenceDate) : parseUtcDate(new Date());
+  if (!ref) return null;
 
-  const ref = referenceDate ? dayjs(referenceDate) : dayjs();
-  if (!ref.isValid()) return null;
-
-  // Total days since LMP
-  const totalDays = ref.diff(lmp, 'day');
-
-  if (totalDays < 0) return null; // LMP is in the future
+  const totalDays = Math.round((ref.getTime() - lmp.getTime()) / MS_PER_DAY);
+  if (totalDays < 0 || totalDays > 420) return null;
 
   const weeks = Math.floor(totalDays / 7);
   const days = totalDays % 7;
@@ -69,66 +73,40 @@ function calculateGestationalAge(lmpDate, referenceDate = null) {
     weeks,
     days,
     totalDays,
-    formatted: `${weeks} weeks + ${days} days`,
+    formatted: `${weeks} week${weeks !== 1 ? 's' : ''} + ${days} day${days !== 1 ? 's' : ''}`,
     shortFormatted: `${weeks}w${days}d`,
   };
 }
 
-/**
- * Calculates EDD back-calculated from an ultrasound dating.
- * If an ultrasound performed on a specific date assigns a gestational age,
- * we can back-calculate to find the conceptual LMP and then the EDD.
- * 
- * @param {string|Date} ultrasoundDate - The date the ultrasound was performed
- * @param {number} gestAgeWeeks - Gestational age in weeks as determined by ultrasound
- * @param {number} [gestAgeDays=0] - Additional gestational age days beyond weeks
- * @returns {{ edd: string, eddFormatted: string, conceptualLmp: string } | null} Calculated EDD or null if invalid
- * 
- * @example
- * calculateEDDFromUltrasound('2026-03-10', 12, 3)
- * // Returns EDD based on US dating
- */
 function calculateEDDFromUltrasound(ultrasoundDate, gestAgeWeeks, gestAgeDays = 0) {
-  if (!ultrasoundDate || gestAgeWeeks === undefined || gestAgeWeeks === null) return null;
+  const usDate = parseUtcDate(ultrasoundDate);
+  if (!usDate) return null;
 
-  const usDate = dayjs(ultrasoundDate);
-  if (!usDate.isValid()) return null;
+  const weeks = Number(gestAgeWeeks);
+  const days = Number(gestAgeDays);
+  if (!Number.isInteger(weeks) || weeks < 0 || weeks > 45) return null;
+  if (!Number.isInteger(days) || days < 0 || days > 6) return null;
 
-  const totalGestDays = (gestAgeWeeks * 7) + gestAgeDays;
-
-  // Back-calculate the conceptual LMP
-  const conceptualLmp = usDate.subtract(totalGestDays, 'day');
-
-  // Calculate EDD from conceptual LMP
-  const edd = conceptualLmp.add(280, 'day');
+  const totalGestDays = (weeks * 7) + days;
+  const conceptualLmp = addUtcDays(usDate, -totalGestDays);
+  const edd = addUtcDays(conceptualLmp, 280);
 
   return {
-    edd: edd.format('YYYY-MM-DD'),
-    eddFormatted: edd.format('MMMM D, YYYY'),
-    conceptualLmp: conceptualLmp.format('YYYY-MM-DD'),
+    edd: formatIsoUtc(edd),
+    eddFormatted: formatLongUtc(edd),
+    conceptualLmp: formatIsoUtc(conceptualLmp),
   };
 }
 
-/**
- * Determines the trimester of pregnancy based on gestational age.
- * 
- * @param {number} gestWeeks - Gestational age in weeks
- * @returns {'first'|'second'|'third'|'unknown'} The trimester label
- */
 function getTrimester(gestWeeks) {
-  if (gestWeeks < 0) return 'unknown';
+  if (typeof gestWeeks !== 'number' || !Number.isFinite(gestWeeks) || gestWeeks < 0 || gestWeeks > 45) {
+    return 'unknown';
+  }
   if (gestWeeks <= 13) return 'first';
-  if (gestWeeks <= 26) return 'second';
+  if (gestWeeks <= 27) return 'second';
   return 'third';
 }
 
-/**
- * Formats a gestational age object into a readable string.
- * 
- * @param {{ weeks: number, days: number }} gestAge - Gestational age object
- * @param {'full'|'short'} [format='full'] - Output format
- * @returns {string} Formatted string like "14 weeks + 3 days" or "14w3d"
- */
 function formatGestationalAge(gestAge, format = 'full') {
   if (!gestAge) return 'N/A';
   const { weeks, days } = gestAge;

@@ -32,7 +32,6 @@ export function ConfirmProvider({ children }) {
     if (!dialog) return undefined;
     const handleKeyDown = (event) => {
       if (event.key === 'Escape') finish(false);
-      if (event.key === 'Enter') finish(true);
     };
     document.addEventListener('keydown', handleKeyDown);
     return () => document.removeEventListener('keydown', handleKeyDown);

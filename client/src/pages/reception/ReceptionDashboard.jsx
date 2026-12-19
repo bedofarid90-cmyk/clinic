@@ -7,14 +7,14 @@ import React from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from 'react-router-dom';
 import toast from 'react-hot-toast';
-import { Calendar, CheckCircle2, DollarSign, Plus, ClipboardList } from 'lucide-react';
+import { Calendar, CheckCircle2, DollarSign, Plus, ClipboardList, Clock } from 'lucide-react';
 import { api } from '../../api/index';
 import { StatCard } from '../../components/ui/StatCard';
 import { Button } from '../../components/ui/Button';
 import { Badge } from '../../components/ui/Badge';
 import { formatCurrency, getStatusColor, getStatusLabel, getVisitTypeLabel } from '../../utils/formatters';
 import { useAuthStore } from '../../store/authStore';
-import { clinicDate } from '../../utils/clinicTime';
+import { clinicDate, formatClinicTime } from '../../utils/clinicTime';
 import dayjs from 'dayjs';
 import { useLanguage } from '../../utils/LanguageContext';
 
@@ -22,7 +22,7 @@ export default function ReceptionDashboard() {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const { clinic } = useAuthStore();
-  const { t } = useLanguage();
+  const { t, language } = useLanguage();
   const today = clinicDate(clinic?.timezone);
   const enabledFeatures = clinic?.enabled_features || [];
   const appointmentsEnabled = enabledFeatures.includes('appointments');
@@ -35,7 +35,6 @@ export default function ReceptionDashboard() {
     refetchInterval: 30_000,
     enabled: appointmentsEnabled,
   });
-
   const { data: finData } = useQuery({
     queryKey: ['financial', 'shift-end', today],
     queryFn: () => api.financial.getShiftEndReport(today),
@@ -112,7 +111,7 @@ export default function ReceptionDashboard() {
           icon={<DollarSign size={20} />}
           iconBg="bg-primary-50 dark:bg-primary-900/30"
           iconColor="text-primary-600 dark:text-primary-400"
-          subtitle={`${t('Net:')} ${formatCurrency(fin?.financial?.net_cash_in_drawer || 0)}`}
+          subtitle={<span dir="rtl" className="flex flex-wrap items-center justify-between gap-x-2"><span>{t('Net:')}</span><bdi dir="ltr" className="whitespace-nowrap tabular-nums">{formatCurrency(fin?.financial?.net_cash_in_drawer || 0)}</bdi></span>}
         />}
       </div>
 
@@ -139,7 +138,10 @@ export default function ReceptionDashboard() {
                 </div>
                 <div className="flex-1 min-w-0">
                   <p className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">{appt.patient_name}</p>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">{appt.patient_code} · {t(getVisitTypeLabel(appt.visit_type))}</p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">{t(getVisitTypeLabel(appt.visit_type))}</p>
+                  {appt.checked_in_at && <p className="mt-1 inline-flex items-center gap-1 text-xs text-slate-500 dark:text-slate-400" dir="auto">
+                    <Clock size={12} />{t('Arrival')}: <time dateTime={appt.checked_in_at} dir="ltr">{formatClinicTime(appt.checked_in_at, clinic?.timezone, language)}</time>
+                  </p>}
                 </div>
                 <Badge className={getStatusColor(appt.status)} dot>
                   {t(getStatusLabel(appt.status))}

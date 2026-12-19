@@ -14,9 +14,16 @@ Reception Check-In → ★ YOUR ROLE (Triage) ★ → Main Doctor Consultation
 
 **Login:**
 - URL: `http://[server-ip]:3000` (open in any browser)
-- Username: `assistant` (or your assigned username)
+- Username: your assigned username (`assistant_doctor` role)
 - Password: provided by clinic admin
-- After login you are automatically directed to the **Triage Queue**
+- After login you are automatically directed to the **Triage / Initial Exam Queue**
+
+> **Latest v2.0 Notes:**
+> - **Initial Examination Notes / Other Comments (`triage_notes`):** Always visible directly on the triage form (no need to expand Medical History) and automatically forwarded to the doctor header and printed prescriptions.
+> - **Age / Date of Birth:** Recorded during initial examination (reception registers patients without age/DOB).
+> - **Blood Group & Lab Validation:** Lab test names are automatically canonicalized; `Blood Group` must be one of `A+`, `A-`, `B+`, `B-`, `AB+`, `AB-`, `O+`, `O-`.
+> - **Exclusive Triage Lock:** Opening a visit acquires an exclusive lock lease so two team members cannot overwrite each other's changes simultaneously.
+> - **Attachments:** Upload JPG, PNG, WEBP, BMP, TIFF, or PDF files up to **20 MB** (verified by file signature); the file picker automatically clears after each successful upload.
 
 ---
 

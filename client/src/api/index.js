@@ -28,6 +28,10 @@ export const clinic = {
     client.put('/clinic/profile', payload).then((r) => r.data),
   updateAssistantLabs: (tests) =>
     client.put('/clinic/assistant-labs', { tests }).then((r) => r.data),
+  updateTriageSettings: (settings) =>
+    client.put('/clinic/triage-settings', settings).then((r) => r.data),
+  updatePatientDeleteAccess: (allowed_user_ids) =>
+    client.put('/clinic/patient-delete-access', { allowed_user_ids }).then((r) => r.data),
   getPrintTemplate: (kind) =>
     client.get(`/clinic/templates/${kind}`, { responseType: 'blob' }).then((r) => r.data),
   uploadPrintTemplate: (kind, formData) =>
@@ -57,12 +61,20 @@ export const superAdmin = {
     client.get('/super-admin/clinics').then((r) => r.data),
   updateClinic: (id, payload) =>
     client.patch(`/super-admin/clinics/${id}`, payload).then((r) => r.data),
+  getPlans: () => client.get('/super-admin/plans').then((r) => r.data),
+  createPlan: (payload) => client.post('/super-admin/plans', payload).then((r) => r.data),
+  updatePlan: (id, payload) => client.put(`/super-admin/plans/${id}`, payload).then((r) => r.data),
   getUpdates: () => client.get('/super-admin/updates').then((r) => r.data),
   publishUpdate: (payload) => client.post('/super-admin/updates', payload).then((r) => r.data),
 };
 
 export const platformUpdates = {
   getLatest: () => client.get('/platform-updates/latest').then((r) => r.data),
+};
+
+export const activity = {
+  getMine: (date) => client.get('/activity/mine', { params: { date } }).then((r) => r.data),
+  getDailySummary: (date) => client.get('/activity/daily-summary', { params: { date } }).then((r) => r.data),
 };
 
 export const patients = {
@@ -74,6 +86,8 @@ export const patients = {
     client.post('/patients', payload).then((r) => r.data),
   update: (id, payload) =>
     client.put(`/patients/${id}`, payload).then((r) => r.data),
+  delete: (id) =>
+    client.delete(`/patients/${id}`).then((r) => r.data),
   getVisitHistory: (id, params) =>
     client.get(`/patients/${id}/visits`, { params }).then((r) => r.data),
 };
@@ -85,8 +99,12 @@ export const appointments = {
     client.get('/appointments/today').then((r) => r.data),
   create: (payload) =>
     client.post('/appointments', payload).then((r) => r.data),
+  ensureVisit: (id) =>
+    client.post(`/appointments/${id}/ensure-visit`).then((r) => r.data),
   updateStatus: (id, status) =>
     client.put(`/appointments/${id}/status`, { status }).then((r) => r.data),
+  updateVisitType: (id, visit_type) =>
+    client.put(`/appointments/${id}/visit-type`, { visit_type }).then((r) => r.data),
   getQueue: () =>
     client.get('/appointments/queue').then((r) => r.data),
   cancel: (id) =>
@@ -96,6 +114,10 @@ export const appointments = {
 export const visits = {
   getById: (id) =>
     client.get(`/visits/${id}`).then((r) => r.data),
+  acquireTriageLock: (visitId, lockToken) =>
+    client.post(`/visits/${visitId}/triage-lock`, { lock_token: lockToken }).then((r) => r.data),
+  releaseTriageLock: (visitId, lockToken) =>
+    client.delete(`/visits/${visitId}/triage-lock`, { data: { lock_token: lockToken } }).then((r) => r.data),
   saveTriage: (visitId, triageData) =>
     client.put(`/visits/${visitId}/triage`, triageData).then((r) => r.data),
   getTriageQueue: () =>
@@ -128,13 +150,17 @@ export const prescriptions = {
     client.get(`/prescriptions/patient/${patientId}`, { params }).then((r) => r.data),
   markPrinted: (id) =>
     client.put(`/prescriptions/${id}/mark-printed`).then((r) => r.data),
+  getTemplates: () => client.get('/prescriptions/templates').then((r) => r.data),
+  createTemplate: (payload) => client.post('/prescriptions/templates', payload).then((r) => r.data),
+  updateTemplate: (id, payload) => client.put(`/prescriptions/templates/${id}`, payload).then((r) => r.data),
+  deleteTemplate: (id) => client.delete(`/prescriptions/templates/${id}`).then((r) => r.data),
 };
 
 export const drugs = {
   getAll: (params) =>
     client.get('/drugs', { params }).then((r) => r.data),
-  search: (search) =>
-    client.get('/drugs', { params: { search } }).then((r) => r.data),
+  search: (search, options = {}) =>
+    client.get('/drugs', { params: { search, ...options } }).then((r) => r.data),
   getFavorites: () =>
     client.get('/drugs/favorites').then((r) => r.data),
   getCategories: () =>
@@ -145,6 +171,9 @@ export const drugs = {
     client.post('/drugs', payload).then((r) => r.data),
   update: (drugId, payload) =>
     client.put(`/drugs/${drugId}`, payload).then((r) => r.data),
+  saveRegimen: (drugId, payload) => client.put(`/drugs/${drugId}/regimen`, payload).then((r) => r.data),
+  getAlternatives: (drugId) => client.get(`/drugs/${drugId}/alternatives`).then((r) => r.data),
+  importBulk: (drugs) => client.post('/drugs/bulk', { drugs }).then((r) => r.data),
 };
 
 export const financial = {
@@ -165,8 +194,16 @@ export const financial = {
 export const templates = {
   getAll: (params) =>
     client.get('/templates', { params }).then((r) => r.data),
+  getHidden: () =>
+    client.get('/templates/hidden').then((r) => r.data),
   create: (payload) =>
     client.post('/templates', payload).then((r) => r.data),
+  copy: (id) =>
+    client.post(`/templates/${id}/copy`).then((r) => r.data),
+  hide: (id) =>
+    client.post(`/templates/${id}/hide`).then((r) => r.data),
+  restore: (id) =>
+    client.post(`/templates/${id}/restore`).then((r) => r.data),
   update: (id, payload) =>
     client.put(`/templates/${id}`, payload).then((r) => r.data),
   delete: (id) =>
@@ -191,6 +228,7 @@ const api = {
   clinic,
   superAdmin,
   platformUpdates,
+  activity,
   patients,
   appointments,
   visits,

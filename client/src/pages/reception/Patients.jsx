@@ -9,27 +9,27 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { useForm } from 'react-hook-form';
 import { useLocation, useNavigate } from 'react-router-dom';
 import toast from 'react-hot-toast';
-import { Plus, Search, User, Edit2 } from 'lucide-react';
+import { Plus, Search, User, Edit2, Trash2 } from 'lucide-react';
 import { api } from '../../api/index';
 import { Button } from '../../components/ui/Button';
 import { Input } from '../../components/ui/Input';
-import { Select } from '../../components/ui/Select';
 import { Modal } from '../../components/ui/Modal';
 import { formatDate } from '../../utils/formatters';
 import { useLanguage } from '../../utils/LanguageContext';
-
-const BLOOD_TYPES = [
-  { value: '', label: 'Unknown' },
-  ...['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-'].map(v => ({ value: v, label: v })),
-];
+import { useAuthStore } from '../../store/authStore';
+import { useConfirm } from '../../components/ui/ConfirmProvider';
+import { useDebounce } from '../../hooks/useDebounce';
 
 export default function ReceptionPatients() {
   const qc = useQueryClient();
   const { t } = useLanguage();
+  const confirm = useConfirm();
+  const user = useAuthStore(state => state.user);
   const location = useLocation();
   const navigate = useNavigate();
 
   const [search, setSearch] = useState('');
+  const debouncedSearch = useDebounce(search, 300);
   const [page, setPage] = useState(1);
   const [showNew, setShowNew] = useState(false);
   const [editingPatient, setEditingPatient] = useState(null);
@@ -41,10 +41,12 @@ export default function ReceptionPatients() {
   }, [location.pathname]);
 
   const { data, isLoading } = useQuery({
-    queryKey: ['patients', { search, page }],
-    queryFn: () => api.patients.getAll({ search, page, limit: 20 }),
+    queryKey: ['patients', { search: debouncedSearch, page }],
+    queryFn: () => api.patients.getAll({ search: debouncedSearch, page, limit: 20 }),
     placeholderData: (prev) => prev,
   });
+  const { data: clinicProfileData } = useQuery({ queryKey: ['clinic', 'profile'], queryFn: api.clinic.getProfile });
+  const canDeletePatients = clinicProfileData?.data?.patient_delete_user_ids?.map(Number).includes(Number(user?.id)) === true;
 
   const { register, handleSubmit, reset, formState: { errors } } = useForm();
 
@@ -60,8 +62,8 @@ export default function ReceptionPatients() {
   const createPatient = useMutation({
     mutationFn: api.patients.create,
     onSuccess: (res) => {
-      const code = res?.data?.patient?.patient_code || '';
-      toast.success(`${t('Patient registered')}: ${code}`);
+      const code = res?.data?.patient?.patient_code;
+      toast.success(code ? `${t('Patient registered')} · ${t('Patient Code')}: ${code}` : t('Patient registered'));
       qc.invalidateQueries({ queryKey: ['patients'] });
       closeModal();
     },
@@ -78,15 +80,38 @@ export default function ReceptionPatients() {
     onError: (err) => toast.error(err?.response?.data?.message || err.message || t('Update failed')),
   });
 
+  const deletePatient = useMutation({
+    mutationFn: api.patients.delete,
+    onSuccess: (res) => {
+      toast.success(res?.attachment_cleanup_pending ? t('Patient deleted but an attachment could not be removed') : t('Patient record permanently deleted'));
+      qc.invalidateQueries({ queryKey: ['patients'] });
+      qc.invalidateQueries({ queryKey: ['appointments'] });
+      qc.invalidateQueries({ queryKey: ['financial'] });
+    },
+    onError: (err) => {
+      // The shared API client already displays 5xx errors. Keep a single
+      // toast for those responses, while retaining local messages for 4xx.
+      if (Number(err?.response?.status) >= 500) return;
+      toast.error(err?.response?.data?.message || t('Could not delete patient record'));
+    },
+  });
+
+  const requestPatientDeletion = async (patient) => {
+    if (!canDeletePatients) return;
+    const accepted = await confirm(t('Permanent patient deletion warning'), {
+      title: t('Delete Patient Record'),
+      confirmLabel: t('Delete permanently'),
+      tone: 'danger',
+    });
+    if (accepted) deletePatient.mutate(patient.id);
+  };
+
   const openEdit = (p) => {
     setEditingPatient(p);
     reset({
       full_name: p.full_name || '',
       phone: p.phone || '',
       secondary_phone: p.secondary_phone || '',
-      date_of_birth: p.date_of_birth || '',
-      age: p.age ?? '',
-      blood_type: p.blood_type || '',
       national_id: p.national_id || '',
       address: p.address || '',
       emergency_contact_name: p.emergency_contact_name || '',
@@ -119,7 +144,7 @@ export default function ReceptionPatients() {
 
       {/* Search */}
       <Input
-        placeholder={t('Search by name, phone, or patient code...')}
+        placeholder={t('Search patient by name, phone, or code...')}
         leftAddon={<Search size={14} />}
         value={search}
         onChange={e => { setSearch(e.target.value); setPage(1); }}
@@ -139,7 +164,7 @@ export default function ReceptionPatients() {
             <table className="w-full text-sm">
               <thead className="bg-slate-50 dark:bg-slate-800 text-xs font-semibold text-slate-600 dark:text-slate-400 uppercase tracking-wide">
                 <tr>
-                  {['Code', 'Name', 'Age', 'Phone', 'Blood', 'Registered', 'Actions'].map(h => (
+                  {['Patient Code', 'Name', 'Age', 'Phone', 'Registered', 'Actions'].map(h => (
                     <th key={h} className="px-4 py-3 text-left">{t(h)}</th>
                   ))}
                 </tr>
@@ -147,17 +172,12 @@ export default function ReceptionPatients() {
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                 {patients.map(p => (
                   <tr key={p.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors">
-                    <td className="px-4 py-3 font-mono text-xs text-primary-600 dark:text-primary-400">{p.patient_code}</td>
+                    <td className="px-4 py-3 font-mono font-semibold text-primary-700 dark:text-primary-300" dir="ltr">{p.patient_code}</td>
                     <td className="px-4 py-3 font-medium text-slate-900 dark:text-slate-100">{p.full_name}</td>
                     <td className="px-4 py-3 text-slate-500">
                       {p.age ?? (p.date_of_birth ? `${Math.floor((Date.now() - new Date(p.date_of_birth)) / 31557600000)}` : '—')}
                     </td>
-                    <td className="px-4 py-3 text-slate-500 font-mono">{p.phone}</td>
-                    <td className="px-4 py-3">
-                      <span className="px-1.5 py-0.5 rounded bg-red-50 dark:bg-red-900/20 text-red-700 dark:text-red-300 text-xs font-bold">
-                        {p.blood_type || '?'}
-                      </span>
-                    </td>
+                    <td className="px-4 py-3 text-slate-500 font-mono">{p.phone || '—'}</td>
                     <td className="px-4 py-3 text-slate-400 text-xs">{formatDate(p.created_at)}</td>
                     <td className="px-4 py-3">
                       <button
@@ -167,6 +187,15 @@ export default function ReceptionPatients() {
                       >
                         <Edit2 size={14} />
                       </button>
+                      {canDeletePatients && <button
+                        onClick={() => requestPatientDeletion(p)}
+                        disabled={deletePatient.isPending}
+                        className="ml-2 rounded p-1 text-red-500 hover:bg-red-50 hover:text-red-700 disabled:opacity-50 dark:hover:bg-red-950/30"
+                        title={t('Delete Patient Record')}
+                        aria-label={`${t('Delete Patient Record')}: ${p.full_name}`}
+                      >
+                        <Trash2 size={14} />
+                      </button>}
                     </td>
                   </tr>
                 ))}
@@ -196,19 +225,17 @@ export default function ReceptionPatients() {
                 error={errors.full_name?.message}
                 {...register('full_name', { required: t('Name is required') })} />
             </div>
-            <Input label={t('Phone')} required placeholder="01xxxxxxxxx"
+            <Input label={t('Phone (optional)')} placeholder="01xxxxxxxxx"
               error={errors.phone?.message}
-              {...register('phone', { required: t('Phone is required') })} />
+              {...register('phone')} />
             <Input label={t('Secondary Phone')} placeholder="01xxxxxxxxx" {...register('secondary_phone')} />
-            <Input label={t('Date of Birth')} type="date" {...register('date_of_birth')} />
-            <Input label={t('Age (if DOB unknown)')} type="number" min="0" max="120" {...register('age')} />
-            <Select label={t('Blood Type')} options={BLOOD_TYPES.map(o => ({ ...o, label: t(o.label) }))} {...register('blood_type')} />
             <Input label={t('National ID')} placeholder={t('14-digit ID')} {...register('national_id')} />
             <div className="sm:col-span-2">
               <Input label={t('Address')} placeholder={t('Street, City')} {...register('address')} />
             </div>
             <Input label={t('Emergency Contact Name')} {...register('emergency_contact_name')} />
             <Input label={t('Emergency Contact Phone')} {...register('emergency_contact_phone')} />
+            <p className="sm:col-span-2 text-xs text-slate-500">{t('Blood type is recorded during the initial examination.')}</p>
           </div>
           <div className="flex justify-end gap-3 pt-2 border-t border-slate-200 dark:border-slate-700">
             <Button type="button" variant="secondary" onClick={closeModal}>{t('Cancel')}</Button>

@@ -25,6 +25,7 @@ const saasRoutes         = require('./routes/saas');
 const clinicRoutes       = require('./routes/clinic');
 const superAdminRoutes   = require('./routes/superAdmin');
 const platformUpdatesRoutes = require('./routes/platformUpdates');
+const activityRoutes      = require('./routes/activity');
 const patientRoutes      = require('./routes/patients');
 const appointmentRoutes  = require('./routes/appointments');
 const visitRoutes        = require('./routes/visits');
@@ -40,9 +41,18 @@ const { runBackup } = require('./utils/backup');
 const app = express();
 const PORT = process.env.PORT || 3001;
 
+// Optional reverse proxy trust configuration (e.g., TRUST_PROXY=1 or true)
+if (process.env.TRUST_PROXY) {
+  const rawTrust = process.env.TRUST_PROXY.trim().toLowerCase();
+  if (rawTrust === 'true') app.set('trust proxy', true);
+  else if (rawTrust === 'false') app.set('trust proxy', false);
+  else if (/^\d+$/.test(rawTrust)) app.set('trust proxy', Number(rawTrust));
+  else app.set('trust proxy', process.env.TRUST_PROXY.trim());
+}
+
 // ─────────────────────────────────────────────────────────────
 // SaaS + LAN CORS Configuration
-// Supports CORS_ORIGINS env (comma-separated URLs or '*'), localhost, and LAN IPs
+// Supports CORS_ORIGINS env (comma-separated URLs), localhost, and LAN IPs
 // ─────────────────────────────────────────────────────────────
 const configuredOrigins = (process.env.CORS_ORIGINS || '')
   .split(',')
@@ -53,7 +63,12 @@ if (configuredOrigins.includes('*')) {
   throw new Error('CORS_ORIGINS cannot contain * while credentialed requests are enabled. Configure exact origins instead.');
 }
 
+const allowLocalOrigins = process.env.NODE_ENV !== 'production'
+  || process.env.ALLOW_LAN_ORIGINS === 'true'
+  || configuredOrigins.length === 0;
+
 function isAllowedLocalOrigin(origin) {
+  if (!allowLocalOrigins) return false;
   let parsed;
   try { parsed = new URL(origin); } catch { return false; }
   if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password || parsed.origin !== origin) return false;
@@ -80,7 +95,7 @@ app.use(cors({
 app.use(helmet({
   crossOriginResourcePolicy: { policy: 'cross-origin' },
 }));
-app.use(morgan('dev'));
+app.use(morgan(process.env.NODE_ENV === 'production' ? 'combined' : 'dev'));
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true }));
 
@@ -92,6 +107,7 @@ app.use('/api/v1/saas',          saasRoutes);
 app.use('/api/v1/clinic',        clinicRoutes);
 app.use('/api/v1/super-admin',   superAdminRoutes);
 app.use('/api/v1/platform-updates', platformUpdatesRoutes);
+app.use('/api/v1/activity',       activityRoutes);
 app.use('/api/v1/patients',      patientRoutes);
 app.use('/api/v1/appointments',  appointmentRoutes);
 app.use('/api/v1/visits',        visitRoutes);

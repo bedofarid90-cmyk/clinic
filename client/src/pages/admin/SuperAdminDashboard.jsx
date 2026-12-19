@@ -3,10 +3,10 @@
  * @description SaaS Platform Super Admin Control Center — MRR, tenant clinics, quotas, and suspension controls.
  */
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import toast from 'react-hot-toast';
-import { Building2, DollarSign, Users, Activity, CheckCircle, Ban, PlusCircle, Send } from 'lucide-react';
+import { Building2, DollarSign, Users, Activity, CheckCircle, Ban, PlusCircle, Send, Settings2 } from 'lucide-react';
 import { api } from '../../api/index';
 import { StatCard } from '../../components/ui/StatCard';
 import { Badge } from '../../components/ui/Badge';
@@ -14,6 +14,17 @@ import { Button } from '../../components/ui/Button';
 import { formatCurrency, formatDate } from '../../utils/formatters';
 import { useLanguage } from '../../utils/LanguageContext';
 import { useConfirm } from '../../components/ui/ConfirmProvider';
+import PlanManager from './PlanManager';
+import { CLINIC_CORE_FEATURES } from '../../utils/clinicFeatures';
+
+function clinicFeatureList(clinic) {
+  try {
+    const value = clinic.enabled_features_json ? JSON.parse(clinic.enabled_features_json) : CLINIC_CORE_FEATURES.map((feature) => feature.id);
+    return Array.isArray(value) ? value.filter((id) => CLINIC_CORE_FEATURES.some((feature) => feature.id === id)) : CLINIC_CORE_FEATURES.map((feature) => feature.id);
+  } catch {
+    return CLINIC_CORE_FEATURES.map((feature) => feature.id);
+  }
+}
 
 export default function SuperAdminDashboard() {
   const { t } = useLanguage();
@@ -21,6 +32,8 @@ export default function SuperAdminDashboard() {
   const qc = useQueryClient();
   const [updateForm, setUpdateForm] = useState({ title: '', version: '', body: '' });
   const [clinicForm, setClinicForm] = useState({ clinic_name: '', slug: '', owner_name: '', email: '', phone: '', username: '', password: '', plan_id: 'pro' });
+  const [featureClinicId, setFeatureClinicId] = useState(null);
+  const [featureDrafts, setFeatureDrafts] = useState({});
 
   const { data: overviewData } = useQuery({
     queryKey: ['super-admin', 'overview'],
@@ -36,6 +49,7 @@ export default function SuperAdminDashboard() {
     queryKey: ['super-admin', 'updates'],
     queryFn: api.superAdmin.getUpdates,
   });
+  const { data: plansData } = useQuery({ queryKey: ['super-admin', 'plans'], queryFn: api.superAdmin.getPlans });
 
   const updateClinic = useMutation({
     mutationFn: ({ id, payload }) => api.superAdmin.updateClinic(id, payload),
@@ -72,6 +86,12 @@ export default function SuperAdminDashboard() {
   const overview = overviewData?.data || {};
   const clinics = clinicsData?.data || [];
   const platformUpdates = platformUpdatesData?.data || [];
+  const activePlans = (plansData?.data || []).filter((plan) => plan.is_active);
+  useEffect(() => {
+    if (activePlans.length && !activePlans.some((plan) => plan.id === clinicForm.plan_id)) {
+      setClinicForm((form) => ({ ...form, plan_id: activePlans[0].id }));
+    }
+  }, [plansData]);
 
   return (
     <div className="space-y-6 animate-fade-in">
@@ -86,7 +106,7 @@ export default function SuperAdminDashboard() {
           <p className="text-xs text-slate-500 mt-1">{t('Only platform administrators can provision new clinic workspaces.')}</p>
         </div>
         <p className="text-xs text-slate-500">{t('Clinics are created after offline payment confirmation. The selected plan will be recorded as paid.')}</p>
-        <form className="grid grid-cols-1 md:grid-cols-3 gap-3" onSubmit={e => { e.preventDefault(); createClinic.mutate(clinicForm); }}>
+        <form className="grid grid-cols-1 md:grid-cols-3 items-end gap-3" onSubmit={e => { e.preventDefault(); createClinic.mutate(clinicForm); }}>
           <input aria-label={t('Clinic name')} required minLength={2} value={clinicForm.clinic_name} onChange={e => setClinicForm({ ...clinicForm, clinic_name: e.target.value })} placeholder={t('Clinic name')} className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm" />
           <input aria-label={t('Workspace code')} value={clinicForm.slug} onChange={e => setClinicForm({ ...clinicForm, slug: e.target.value })} placeholder={t('Workspace code (optional)')} className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm" />
           <input aria-label={t('Lead doctor')} required minLength={2} value={clinicForm.owner_name} onChange={e => setClinicForm({ ...clinicForm, owner_name: e.target.value })} placeholder={t('Lead doctor name')} className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm" />
@@ -94,17 +114,17 @@ export default function SuperAdminDashboard() {
           <input aria-label={t('Clinic phone')} value={clinicForm.phone} onChange={e => setClinicForm({ ...clinicForm, phone: e.target.value })} placeholder={t('Clinic phone (optional)')} className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm" />
           <input aria-label={t('Owner username')} required minLength={3} pattern="[A-Za-z0-9._-]+" value={clinicForm.username} onChange={e => setClinicForm({ ...clinicForm, username: e.target.value })} placeholder={t('Owner username')} className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm" />
           <input aria-label={t('Temporary owner password')} required minLength={12} type="password" autoComplete="new-password" value={clinicForm.password} onChange={e => setClinicForm({ ...clinicForm, password: e.target.value })} placeholder={t('Initial password (12+ characters)')} className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm" />
-          <label className="flex flex-col gap-1 text-xs text-slate-500">
+          <label className="flex flex-col gap-1 text-xs text-slate-500 min-w-0">
             {t('Paid plan')}
-            <select value={clinicForm.plan_id} onChange={e => setClinicForm({ ...clinicForm, plan_id: e.target.value })} className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm text-slate-900 dark:text-slate-100">
-              <option value="starter">{t('Starter')} · {formatCurrency(499)} / {t('month')}</option>
-              <option value="pro">{t('Pro')} · {formatCurrency(1299)} / {t('month')}</option>
-              <option value="enterprise">{t('Enterprise')} · {formatCurrency(2999)} / {t('month')}</option>
+            <select value={clinicForm.plan_id} onChange={e => setClinicForm({ ...clinicForm, plan_id: e.target.value })} className="w-full min-w-0 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm text-slate-900 dark:text-slate-100">
+              {activePlans.map((plan) => <option key={plan.id} value={plan.id}>{t(plan.name)} · {formatCurrency(plan.price_monthly)} / {t('month')}</option>)}
             </select>
           </label>
-          <Button type="submit" loading={createClinic.isPending} className="md:col-span-2">{t('Create clinic workspace')}</Button>
+          <Button type="submit" loading={createClinic.isPending} disabled={!activePlans.length} className="md:col-span-2">{t('Create clinic workspace')}</Button>
         </form>
       </section>
+
+      <PlanManager />
 
       <section className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700 p-5 space-y-4">
         <div>
@@ -126,7 +146,7 @@ export default function SuperAdminDashboard() {
       </section>
 
       {/* KPIs */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
         <StatCard
           title={t('Monthly Recurring Revenue')}
           value={formatCurrency(overview.mrr || 0)}
@@ -175,7 +195,7 @@ export default function SuperAdminDashboard() {
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
               {clinics.map(c => (
-                <tr key={c.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                <React.Fragment key={c.id}><tr className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
                   <td className="px-4 py-3">
                     <p className="font-semibold text-slate-900 dark:text-slate-100">{c.name}</p>
                     <p className="text-xs font-mono text-primary-600">{c.slug}</p>
@@ -200,9 +220,7 @@ export default function SuperAdminDashboard() {
                         }
                       }}
                     >
-                      <option value="starter">{t('Starter')}</option>
-                      <option value="pro">{t('Pro')}</option>
-                      <option value="enterprise">{t('Enterprise')}</option>
+                      {activePlans.map((plan) => <option key={plan.id} value={plan.id}>{t(plan.name)}</option>)}
                     </select>
                   </td>
                   <td className="px-4 py-3 text-xs text-slate-500">
@@ -222,7 +240,11 @@ export default function SuperAdminDashboard() {
                     </Badge>
                   </td>
                   <td className="px-4 py-3">
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Button size="xs" variant="outline" leftIcon={<Settings2 size={12} />} onClick={() => {
+                        setFeatureClinicId(featureClinicId === c.id ? null : c.id);
+                        setFeatureDrafts((drafts) => ({ ...drafts, [c.id]: drafts[c.id] || clinicFeatureList(c) }));
+                      }}>{t('Clinic features')}</Button>
                       {c.is_active && c.subscription_status === 'active' && (
                         <Button
                           size="xs"
@@ -266,7 +288,10 @@ export default function SuperAdminDashboard() {
                       )}
                     </div>
                   </td>
-                </tr>
+                </tr>{featureClinicId === c.id && <tr><td colSpan={6} className="bg-slate-50/80 px-5 py-4 dark:bg-slate-800/40"><div className="flex flex-wrap items-center gap-x-5 gap-y-3">{CLINIC_CORE_FEATURES.map((feature) => <label key={feature.id} className="flex items-center gap-2 text-xs"><input type="checkbox" checked={(featureDrafts[c.id] || clinicFeatureList(c)).includes(feature.id)} onChange={(event) => setFeatureDrafts((drafts) => {
+                    const current = drafts[c.id] || clinicFeatureList(c);
+                    return { ...drafts, [c.id]: event.target.checked ? [...current, feature.id] : current.filter((id) => id !== feature.id) };
+                  })} /><span>{t(feature.label)}</span></label>)}<Button size="xs" loading={updateClinic.isPending} onClick={() => updateClinic.mutate({ id: c.id, payload: { enabled_features: featureDrafts[c.id] || clinicFeatureList(c) } })}>{t('Save features')}</Button></div></td></tr>}</React.Fragment>
               ))}
             </tbody>
           </table>

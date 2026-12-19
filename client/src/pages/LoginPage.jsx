@@ -28,20 +28,6 @@ export default function LoginPage() {
   const [showSlugField, setShowSlugField] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
 
-  React.useEffect(() => {
-    try {
-      const token = localStorage.getItem('clinic_token');
-      if (token) JSON.parse(token);
-    } catch {
-      localStorage.removeItem('clinic_token');
-      localStorage.removeItem('clinic_user');
-      localStorage.removeItem('clinic_tenant');
-      sessionStorage.removeItem('clinic_token');
-      sessionStorage.removeItem('clinic_user');
-      sessionStorage.removeItem('clinic_tenant');
-    }
-  }, []);
-
   const { register, handleSubmit, formState: { errors } } = useForm();
 
   const onSubmit = async (data) => {

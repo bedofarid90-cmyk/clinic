@@ -1,6 +1,6 @@
 /**
  * @file utils/formatters.js
- * @description Shared formatting utilities for dates, currency, status labels, and patient codes.
+ * @description Shared formatting utilities for dates, currency, status labels, and clinic records.
  */
 
 import dayjs from 'dayjs';
@@ -63,7 +63,7 @@ export function getStatusLabel(status) {
   const labels = {
     booked:            'Booked',
     checked_in:        'Checked In',
-    in_triage:         'In Triage',
+    in_triage:         'Initial Examination',
     ready_for_doctor:  'Ready for Doctor',
     in_consultation:   'In Consultation',
     completed:         'Completed',

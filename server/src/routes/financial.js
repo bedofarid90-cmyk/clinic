@@ -7,7 +7,7 @@
  */
 
 const express = require('express');
-const { body, validationResult } = require('express-validator');
+const { body, param, validationResult } = require('express-validator');
 const { getDb } = require('../database/db');
 const {
   authenticateToken,
@@ -19,12 +19,26 @@ const {
 } = require('../middleware/auth');
 const dayjs = require('dayjs');
 const { clinicDate } = require('../utils/clinicTime');
+const { toMinorUnits, subtractMoney } = require('../utils/money');
 
 const router = express.Router();
 router.use(authenticateToken, requireTenant, requireRole('receptionist', 'main_doctor'), requireClinicFeature('financial'));
 
-router.get('/refundable/:patientId', (req, res, next) => {
+function isValidIsoDateString(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const parsed = new Date(`${value}T00:00:00Z`);
+  return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+}
+
+function isValidYearMonth(value) {
+  if (typeof value !== 'string' || !/^\d{4}-(0[1-9]|1[0-2])$/.test(value)) return false;
+  return isValidIsoDateString(`${value}-01`);
+}
+
+router.get('/refundable/:patientId', [param('patientId').isInt({ min: 1 }).toInt()], (req, res, next) => {
   try {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) return res.status(400).json({ success: false, errors: errors.array() });
     const db = getDb();
     const patient = db.prepare('SELECT id FROM patients WHERE id = ? AND clinic_id = ?').get(req.params.patientId, req.clinicId);
     if (!patient) return res.status(404).json({ success: false, message: 'Patient not found.' });
@@ -48,13 +62,16 @@ router.post('/record', requireRole('receptionist'), requireActiveSubscription, [
   body('service_type')
     .if((value, { req }) => ![true, 1, 'true'].includes(req.body.is_refund))
     .isIn(['new_consultation', 'follow_up', 'pregnancy_check', 'ultrasound_only', 'other']),
-  body('amount').optional().isFloat({ min: 0 }).toFloat().withMessage('Amount must be a positive number'),
+  body('amount').optional().isFloat({ min: 0, max: 1_000_000 }).toFloat().withMessage('Amount must be a valid positive number'),
   body('payment_method').optional().isIn(['cash', 'insurance', 'card']),
   body('is_refund').optional().isBoolean().toBoolean(),
-  body('refund_amount').optional().isFloat({ min: 0.01 }).toFloat(),
+  body('refund_amount').optional().isFloat({ min: 0.01, max: 1_000_000 }).toFloat(),
   body('refund_of_id').optional().isInt({ min: 1 }).toInt(),
+  body('patient_id').optional({ values: 'falsy' }).isInt({ min: 1 }).toInt(),
   body('appointment_id').optional().isInt({ min: 1 }).toInt(),
   body('visit_id').optional().isInt({ min: 1 }).toInt(),
+  body('refund_reason').optional({ values: 'falsy' }).isString().isLength({ max: 1000 }),
+  body('notes').optional({ values: 'falsy' }).isString().isLength({ max: 1000 }),
 ], (req, res, next) => {
   try {
     const errors = validationResult(req);
@@ -87,12 +104,18 @@ router.post('/record', requireRole('receptionist'), requireActiveSubscription, [
     }
 
     if (visit_id) {
-      const visit = db.prepare('SELECT patient_id FROM visits WHERE id = ? AND clinic_id = ?').get(visit_id, req.clinicId);
+      const visit = db.prepare('SELECT patient_id, appointment_id FROM visits WHERE id = ? AND clinic_id = ?').get(visit_id, req.clinicId);
       if (!visit || (patient_id && String(visit.patient_id) !== String(patient_id))) return res.status(422).json({ success: false, message: 'Visit must belong to the selected patient and clinic.' });
+      if (appointment_id && visit.appointment_id && String(visit.appointment_id) !== String(appointment_id)) {
+        return res.status(422).json({ success: false, message: 'Visit does not match the selected appointment.' });
+      }
     }
     if (appointment_id) {
-      const appointment = db.prepare('SELECT patient_id FROM appointments WHERE id = ? AND clinic_id = ?').get(appointment_id, req.clinicId);
+      const appointment = db.prepare('SELECT patient_id, status FROM appointments WHERE id = ? AND clinic_id = ?').get(appointment_id, req.clinicId);
       if (!appointment || (patient_id && String(appointment.patient_id) !== String(patient_id))) return res.status(422).json({ success: false, message: 'Appointment must belong to the selected patient and clinic.' });
+      if (!refund && appointment.status === 'cancelled') {
+        return res.status(422).json({ success: false, message: 'Cannot record a payment against a cancelled appointment.' });
+      }
     }
 
     const insertRecord = db.prepare(`
@@ -104,7 +127,8 @@ router.post('/record', requireRole('receptionist'), requireActiveSubscription, [
       if (refund) {
         const alreadyRefunded = db.prepare('SELECT COALESCE(SUM(refund_amount),0) AS amount FROM financial_records WHERE refund_of_id = ? AND clinic_id = ?')
           .get(req.originalPayment.id, req.clinicId).amount;
-        if (Number(refund_amount) > req.originalPayment.amount - alreadyRefunded + 0.000001) {
+        const remainingMinor = toMinorUnits(req.originalPayment.amount) - toMinorUnits(alreadyRefunded);
+        if (toMinorUnits(refund_amount) > remainingMinor) {
           const err = new Error('Refund exceeds the remaining refundable amount.'); err.statusCode = 422; throw err;
         }
       } else if (appointment_id) {
@@ -118,9 +142,12 @@ router.post('/record', requireRole('receptionist'), requireActiveSubscription, [
           ) refunds ON refunds.refund_of_id = payment.id
           WHERE payment.clinic_id = ? AND payment.appointment_id = ? AND payment.is_refund = 0
         `).get(req.clinicId, req.clinicId, appointment_id).amount;
-        const appointment = db.prepare('SELECT service_fee FROM appointments WHERE id = ? AND clinic_id = ?').get(appointment_id, req.clinicId);
-        const remaining = Math.max(0, Number(appointment.service_fee || 0) - Number(paid || 0));
-        if (Number(amount) > remaining + 0.000001) {
+        const appointment = db.prepare('SELECT service_fee, status FROM appointments WHERE id = ? AND clinic_id = ?').get(appointment_id, req.clinicId);
+        if (!appointment || appointment.status === 'cancelled') {
+          const err = new Error('Cannot record a payment against a cancelled appointment.'); err.statusCode = 422; throw err;
+        }
+        const remainingMinor = Math.max(0, toMinorUnits(appointment.service_fee || 0) - toMinorUnits(paid || 0));
+        if (toMinorUnits(amount) > remainingMinor) {
           const err = new Error('Payment exceeds the remaining appointment balance.'); err.statusCode = 422; throw err;
         }
       }
@@ -160,7 +187,10 @@ router.post('/record', requireRole('receptionist'), requireActiveSubscription, [
 router.get('/report/daily', (req, res, next) => {
   try {
     const db = getDb();
-    const date = req.query.date || clinicDate(getDb(), req.clinicId);
+    const date = req.query.date === undefined ? clinicDate(db, req.clinicId) : req.query.date;
+    if (!isValidIsoDateString(date)) {
+      return res.status(400).json({ success: false, message: 'date must be a valid YYYY-MM-DD date.' });
+    }
 
     const records = db.prepare(`
       SELECT fr.*, p.full_name as patient_name, u.full_name as recorded_by_name
@@ -184,7 +214,7 @@ router.get('/report/daily', (req, res, next) => {
     `).get(req.clinicId, date);
 
     const byServiceType = db.prepare(`
-      SELECT service_type, COUNT(*) as count, COALESCE(SUM(CASE WHEN is_refund=0 THEN amount ELSE 0 END), 0) as total
+      SELECT service_type, COUNT(CASE WHEN is_refund=0 THEN 1 END) as count, COALESCE(SUM(CASE WHEN is_refund=0 THEN amount ELSE 0 END), 0) as total
       FROM financial_records WHERE clinic_id = ? AND recorded_local_date = ?
       GROUP BY service_type
     `).all(req.clinicId, date);
@@ -199,7 +229,11 @@ router.get('/report/daily', (req, res, next) => {
 router.get('/report/weekly', (req, res, next) => {
   try {
     const db = getDb();
-    const refDate = req.query.week ? dayjs(req.query.week) : dayjs(clinicDate(getDb(), req.clinicId));
+    const rawWeek = req.query.week === undefined ? clinicDate(db, req.clinicId) : req.query.week;
+    if (!isValidIsoDateString(rawWeek)) {
+      return res.status(400).json({ success: false, message: 'week must be a valid YYYY-MM-DD date.' });
+    }
+    const refDate = dayjs(rawWeek);
     const weekStart = refDate.startOf('week').format('YYYY-MM-DD');
     const weekEnd = refDate.endOf('week').format('YYYY-MM-DD');
 
@@ -231,7 +265,10 @@ router.get('/report/weekly', (req, res, next) => {
 router.get('/report/monthly', (req, res, next) => {
   try {
     const db = getDb();
-    const month = req.query.month || clinicDate(getDb(), req.clinicId).slice(0, 7);
+    const month = req.query.month === undefined ? clinicDate(db, req.clinicId).slice(0, 7) : req.query.month;
+    if (!isValidYearMonth(month)) {
+      return res.status(400).json({ success: false, message: 'month must be in YYYY-MM format.' });
+    }
     const [year, mon] = month.split('-');
     const startDate = `${year}-${mon}-01`;
     const endDate = dayjs(startDate).endOf('month').format('YYYY-MM-DD');
@@ -246,7 +283,7 @@ router.get('/report/monthly', (req, res, next) => {
     `).all(req.clinicId, startDate, endDate);
 
     const byService = db.prepare(`
-      SELECT service_type, COUNT(*) as count,
+      SELECT service_type, COUNT(CASE WHEN is_refund=0 THEN 1 END) as count,
         COALESCE(SUM(CASE WHEN is_refund=0 THEN amount ELSE 0 END), 0) as total
       FROM financial_records WHERE clinic_id = ? AND recorded_local_date BETWEEN ? AND ?
       GROUP BY service_type
@@ -272,7 +309,10 @@ router.get('/report/monthly', (req, res, next) => {
 router.get('/report/shift-end', (req, res, next) => {
   try {
     const db = getDb();
-    const date = req.query.date || clinicDate(getDb(), req.clinicId);
+    const date = req.query.date === undefined ? clinicDate(db, req.clinicId) : req.query.date;
+    if (!isValidIsoDateString(date)) {
+      return res.status(400).json({ success: false, message: 'date must be a valid YYYY-MM-DD date.' });
+    }
 
     const visitCounts = db.prepare(`
       SELECT a.visit_type, COUNT(*) as count, COALESCE(SUM(a.service_fee), 0) as expected_revenue
@@ -297,10 +337,10 @@ router.get('/report/shift-end', (req, res, next) => {
       FROM financial_records WHERE clinic_id = ? AND recorded_local_date = ?
     `).get(req.clinicId, date);
 
-    const netCash = (financial.cash_collected || 0) - (financial.cash_refunds || 0);
+    const netCash = subtractMoney(financial.cash_collected || 0, financial.cash_refunds || 0);
 
     const transactions = db.prepare(`
-      SELECT fr.*, p.full_name as patient_name, p.patient_code
+      SELECT fr.*, p.full_name as patient_name
       FROM financial_records fr
       LEFT JOIN patients p ON fr.patient_id = p.id AND p.clinic_id = fr.clinic_id
       WHERE fr.clinic_id = ? AND fr.recorded_local_date = ? ORDER BY fr.recorded_at ASC

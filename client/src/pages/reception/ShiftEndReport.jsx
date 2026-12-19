@@ -62,11 +62,15 @@ export default function ShiftEndReport() {
             <p className="text-xs text-slate-500">{t('Date')}: {selectedDate}</p>
           </div>
 
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
             <StatCard
               title={t('Gross Receipts (Before Refunds)')}
               value={formatCurrency(grossReceipts)}
-              subtitle={`${t('Cash')}: ${formatCurrency(fin?.cash_collected || 0)} · ${t('Card')}: ${formatCurrency(fin?.card_collected || 0)} · ${t('Insurance')}: ${formatCurrency(fin?.insurance_collected || 0)}`}
+              subtitle={<div dir="rtl" className="space-y-0.5">
+                {[[t('Cash'), fin?.cash_collected], [t('Card'), fin?.card_collected], [t('Insurance'), fin?.insurance_collected]].map(([label, amount]) => (
+                  <div key={label} className="flex items-center justify-between gap-2"><span>{label}</span><bdi dir="ltr" className="whitespace-nowrap tabular-nums">{formatCurrency(amount || 0)}</bdi></div>
+                ))}
+              </div>}
               icon={<DollarSign size={18} />}
               iconBg="bg-green-50"
               iconColor="text-green-600"
@@ -86,7 +90,10 @@ export default function ShiftEndReport() {
               icon={<DollarSign size={18} />}
               iconBg="bg-primary-50"
               iconColor="text-primary-600"
-              subtitle={`${formatCurrency(cashReceived)} − ${formatCurrency(cashRefunds)} (${t('Cash received minus cash refunds')})`}
+              subtitle={<div dir="rtl" className="space-y-0.5">
+                <p>{t('Cash received minus cash refunds')}</p>
+                <p dir="ltr" className="text-left break-words tabular-nums text-[11px]">{formatCurrency(cashReceived)} − {formatCurrency(cashRefunds)}</p>
+              </div>}
             />
           </div>
 

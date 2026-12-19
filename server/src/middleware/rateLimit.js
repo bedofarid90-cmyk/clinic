@@ -1,13 +1,13 @@
 'use strict';
 
 /** Small in-process limiter for deployments that run a single API process. */
-function createRateLimit({ windowMs, max, message }) {
+function createRateLimit({ windowMs, max, message, maxEntries = 10000 }) {
   const attempts = new Map();
   let lastCleanup = Date.now();
 
   return (req, res, next) => {
     const now = Date.now();
-    if (now - lastCleanup > windowMs) {
+    if (now - lastCleanup > windowMs || attempts.size >= maxEntries) {
       for (const [key, entry] of attempts) {
         if (entry.resetAt <= now) attempts.delete(key);
       }
@@ -17,6 +17,10 @@ function createRateLimit({ windowMs, max, message }) {
     const key = req.ip || req.socket.remoteAddress || 'unknown';
     let entry = attempts.get(key);
     if (!entry || entry.resetAt <= now) {
+      if (!entry && attempts.size >= maxEntries) {
+        const oldestKey = attempts.keys().next().value;
+        if (oldestKey !== undefined) attempts.delete(oldestKey);
+      }
       entry = { count: 0, resetAt: now + windowMs };
       attempts.set(key, entry);
     }

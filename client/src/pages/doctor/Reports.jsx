@@ -58,8 +58,8 @@ export default function DoctorReports() {
     <div className="space-y-5 animate-fade-in">
       <div className="flex items-center justify-between flex-wrap gap-3">
         <div>
-          <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100">{t('Financial Reports')}</h1>
-          <p className="text-sm text-slate-500">{t('Revenue tracking by day, week, and month')}</p>
+          <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100">{t('Accounts')}</h1>
+          <p className="text-sm text-slate-500">{t('Review clinic revenue, refunds, and financial activity by date.')}</p>
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">

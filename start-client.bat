@@ -20,10 +20,10 @@ IF NOT EXIST "node_modules" (
     call npm install
 )
 
-REM If built dist exists, serve it statically (production)
+REM If built dist exists, serve it statically offline using built-in Node server
 IF EXIST "dist\index.html" (
-    echo [INFO] Serving production build...
-    call npx serve dist -l 3000 -s --no-clipboard
+    echo [INFO] Serving production build offline...
+    node serve-dist.mjs
 ) ELSE (
     REM Fall back to Vite dev server
     echo [INFO] No build found. Starting Vite dev server...

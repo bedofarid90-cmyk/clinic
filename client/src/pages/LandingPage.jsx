@@ -16,7 +16,7 @@ import { formatCurrency } from '../utils/formatters';
 import { LanguageSwitcher, useLanguage } from '../utils/LanguageContext';
 
 const FEATURES = [
-  { icon: Activity, title: 'Live 5-Stage Clinic Queue', desc: 'Seamless handoff from Reception check-in to Assistant triage to Main Doctor consultation.' },
+  { icon: Activity, title: 'Live 5-Stage Clinic Queue', desc: 'Seamless handoff from Reception check-in to the initial examination to Main Doctor consultation.' },
   { icon: Baby, title: 'Obstetric & EDD Engine', desc: 'Auto-calculate Gestational Age and EDD from LMP or ultrasound biometry dating.' },
   { icon: Pill, title: 'Egyptian Ob/Gyn Drug DB', desc: 'Pre-loaded Egyptian market medications, clinic favorites, and instant A5 prescription printing.' },
   { icon: FileText, title: 'Ultrasound & EMR Timeline', desc: 'Store ultrasound scans securely per tenant and access full longitudinal patient history.' },
