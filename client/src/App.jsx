@@ -2,8 +2,9 @@
  * @fileoverview Main SaaS application router with multi-role and public onboarding routes.
  */
 
-import React, { useEffect } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { Routes, Route, Navigate, useNavigate, useLocation } from 'react-router-dom';
+import { useQueryClient } from '@tanstack/react-query';
 import { useAuthStore } from '@/store/authStore';
 import { getCookiePreference } from '@/utils/cookiePreferences';
 
@@ -189,15 +190,29 @@ function DarkModeInit() {
 }
 
 export default function App() {
+  const queryClient = useQueryClient();
   const refreshSession = useAuthStore((s) => s.refreshSession);
+  const userId = useAuthStore((s) => s.user?.id ?? null);
+  const clinicId = useAuthStore((s) => s.clinic?.id ?? null);
+  const prevPrincipalRef = useRef(null);
+
+  useEffect(() => {
+    const nextPrincipal = userId ? `${clinicId ?? 'platform'}:${userId}` : null;
+    if (prevPrincipalRef.current !== null && prevPrincipalRef.current !== nextPrincipal) {
+      queryClient.clear();
+    }
+    prevPrincipalRef.current = nextPrincipal;
+  }, [userId, clinicId, queryClient]);
+
   useEffect(() => {
     refreshSession();
     const handleExpiredSession = () => {
+      queryClient.clear();
       useAuthStore.setState({ user: null, clinic: null, isAuthenticated: false, isLoading: false });
     };
     window.addEventListener('clinic:session-expired', handleExpiredSession);
     return () => window.removeEventListener('clinic:session-expired', handleExpiredSession);
-  }, [refreshSession]);
+  }, [refreshSession, queryClient]);
 
   return (
     <AppErrorBoundary>

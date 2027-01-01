@@ -76,9 +76,12 @@ export default function ClinicSettings() {
       reset(profileData.data);
       setAssistantLabs(orderAssistantLabTests(profileData.data.assistant_lab_tests || DEFAULT_ASSISTANT_LAB_TESTS));
       setTriageFields(profileData.data.triage_settings?.visible_fields || TRIAGE_FIELD_OPTIONS.map(([key]) => key));
-      setTriageAllowedUsers(profileData.data.triage_settings?.allowed_user_ids ?? null);
+      const rawAllowedUserIds = profileData.data.triage_settings?.allowed_user_ids;
+      setTriageAllowedUsers(Array.isArray(rawAllowedUserIds) ? rawAllowedUserIds : null);
       setPatientDeleteUsers(profileData.data.patient_delete_user_ids || []);
-      setLegacyReceptionCanPerformInitialExam(profileData.data.triage_settings?.reception_can_perform === true);
+      setLegacyReceptionCanPerformInitialExam(
+        !Array.isArray(rawAllowedUserIds) && profileData.data.triage_settings?.reception_can_perform === true
+      );
     }
   }, [profileData?.data, reset]);
 
@@ -290,7 +293,7 @@ export default function ClinicSettings() {
           {user?.is_owner && <Button size="sm" loading={saveTriageSettings.isPending} leftIcon={<Save size={14} />} onClick={() => {
             const selectedIds = triageAllowedUsers === null
               ? [...assistantStaff.map(member => member.id), ...(legacyReceptionCanPerformInitialExam ? initialExamStaff.filter(member => member.role === 'receptionist').map(member => member.id) : [])]
-              : [...new Set([...triageAllowedUsers, ...(legacyReceptionCanPerformInitialExam ? initialExamStaff.filter(member => member.role === 'receptionist').map(member => member.id) : [])])];
+              : [...new Set(triageAllowedUsers)];
             const receptionistSelected = initialExamStaff.some(member => member.role === 'receptionist' && selectedIds.includes(member.id));
             saveTriageSettings.mutate({
               visible_fields: triageFields,
@@ -317,12 +320,12 @@ export default function ClinicSettings() {
             {initialExamStaff.map(member => {
               const selected = triageAllowedUsers === null
                 ? member.role === 'assistant_doctor' || legacyReceptionCanPerformInitialExam
-                : triageAllowedUsers.includes(member.id) || (member.role === 'receptionist' && legacyReceptionCanPerformInitialExam);
+                : triageAllowedUsers.includes(member.id);
               return <label key={member.id} className="flex cursor-pointer items-center gap-2 rounded-lg border border-slate-200 p-2.5 text-sm dark:border-slate-700">
                 <input type="checkbox" checked={selected} disabled={!user?.is_owner} onChange={event => {
                   const current = new Set(triageAllowedUsers === null
                     ? [...assistantStaff.map(account => account.id), ...(legacyReceptionCanPerformInitialExam ? initialExamStaff.filter(account => account.role === 'receptionist').map(account => account.id) : [])]
-                    : [...triageAllowedUsers, ...(legacyReceptionCanPerformInitialExam ? initialExamStaff.filter(account => account.role === 'receptionist').map(account => account.id) : [])]);
+                    : triageAllowedUsers);
                   if (event.target.checked) current.add(member.id); else current.delete(member.id);
                   setTriageAllowedUsers([...current]);
                   setLegacyReceptionCanPerformInitialExam(false);

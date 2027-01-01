@@ -23,7 +23,11 @@ const resolvePaths = () => ({
   uploadDir: resolveUploadPaths().uploadsBaseDir,
 });
 
-function deriveBackupKey(secret) {
+function deriveBackupKey(secret, salt = null) {
+  if (salt) {
+    return crypto.scryptSync(String(secret), salt, 32, { N: 16384, r: 8, p: 1 });
+  }
+  // Legacy CBK1 compatibility (used only for decrypting pre-v2 archives and existing unit checks).
   return crypto.createHash('sha256').update(String(secret), 'utf8').digest();
 }
 
@@ -40,7 +44,8 @@ function verifySnapshotIntegrity(snapshotPath) {
 }
 
 async function encryptFileAesGcm(sourcePath, targetPath, secret) {
-  const key = deriveBackupKey(secret);
+  const salt = crypto.randomBytes(16);
+  const key = deriveBackupKey(secret, salt);
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
   await new Promise((resolve, reject) => {
@@ -54,7 +59,8 @@ async function encryptFileAesGcm(sourcePath, targetPath, secret) {
       output.destroy();
       reject(err);
     };
-    output.write(Buffer.from('CBK1', 'ascii')); // Magic header for versioned encrypted backups
+    output.write(Buffer.from('CBK2', 'ascii')); // Versioned header with scrypt random salt
+    output.write(salt);
     output.write(iv);
     input.on('error', onError);
     cipher.on('error', onError);
@@ -127,7 +133,7 @@ async function createBackup() {
       archive.on('warning', err => { if (err.code === 'ENOENT') console.warn('[Backup] Skipped missing file:', err.path); else fail(err); });
       archive.pipe(output);
       archive.file(snapshotPath, { name: 'clinic.db' });
-      if (fs.existsSync(uploadDir)) archive.directory(uploadDir, 'uploads');
+      if (fs.existsSync(uploadDir)) archive.glob('**/*', { cwd: uploadDir, ignore: ['**/*.tmp', '*.tmp'] }, { prefix: 'uploads' });
       archive.finalize();
     });
 

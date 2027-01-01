@@ -2,6 +2,8 @@ const WINDOW_NAME_PREFIX = 'clinic-tab:';
 const TAB_ID_HEADER = 'X-Clinic-Tab-Id';
 
 let tabIdPromise;
+let claimChannel = null;
+let currentTabId = null;
 
 function newTabId() {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return crypto.randomUUID();
@@ -24,27 +26,50 @@ function readOrCreateId() {
   return id;
 }
 
+function ensureChannel() {
+  if (claimChannel) return claimChannel;
+  claimChannel = new BroadcastChannel('clinic-tab-session-claims');
+  if (typeof window !== 'undefined') {
+    window.addEventListener('pagehide', () => {
+      if (claimChannel) {
+        claimChannel.close();
+        claimChannel = null;
+      }
+    }, { once: true });
+  }
+  return claimChannel;
+}
+
 async function claimUniqueId() {
   let id = readOrCreateId();
+  currentTabId = id;
   if (typeof BroadcastChannel === 'undefined') return id;
-  const channel = new BroadcastChannel('clinic-tab-session-claims');
-  const nonce = newTabId();
-  let duplicateDetected = false;
-  channel.onmessage = (event) => {
-    const message = event.data;
-    if (message?.type === 'probe' && message.id === id && message.nonce !== nonce) {
-      channel.postMessage({ type: 'claimed', id, nonce: message.nonce });
-    } else if (message?.type === 'claimed' && message.nonce === nonce) {
-      duplicateDetected = true;
-    }
-  };
-  channel.postMessage({ type: 'probe', id, nonce });
-  await new Promise((resolve) => setTimeout(resolve, 120));
-  if (duplicateDetected) {
+  const channel = ensureChannel();
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const nonce = newTabId();
+    let duplicateDetected = false;
+    channel.onmessage = (event) => {
+      const message = event.data;
+      if (message?.type === 'probe' && message.id === currentTabId && message.nonce !== nonce) {
+        channel.postMessage({ type: 'claimed', id: currentTabId, nonce: message.nonce });
+      } else if (message?.type === 'claimed' && message.nonce === nonce) {
+        duplicateDetected = true;
+      }
+    };
+    channel.postMessage({ type: 'probe', id, nonce });
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    if (!duplicateDetected) break;
     id = newTabId();
+    currentTabId = id;
     window.name = `${WINDOW_NAME_PREFIX}${id}`;
   }
-  channel.close();
+  // Keep listener open for the lifetime of the tab so future duplicates rotate their ID.
+  channel.onmessage = (event) => {
+    const message = event.data;
+    if (message?.type === 'probe' && message.id === currentTabId) {
+      channel.postMessage({ type: 'claimed', id: currentTabId, nonce: message.nonce });
+    }
+  };
   return id;
 }
 

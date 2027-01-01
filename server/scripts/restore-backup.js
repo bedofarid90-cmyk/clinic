@@ -18,13 +18,28 @@ const { deriveBackupKey } = require('../src/utils/backup');
 
 function decryptBackupFile(sourcePath, targetZipPath, secret) {
   const data = fs.readFileSync(sourcePath);
-  if (data.length < 32 || data.subarray(0, 4).toString('ascii') !== 'CBK1') {
+  const magic = data.subarray(0, 4).toString('ascii');
+  let key;
+  let iv;
+  let authTag;
+  let ciphertext;
+  if (magic === 'CBK2') {
+    if (data.length < 48) throw new Error('Encrypted backup header is invalid or truncated.');
+    const salt = data.subarray(4, 20);
+    iv = data.subarray(20, 32);
+    authTag = data.subarray(data.length - 16);
+    ciphertext = data.subarray(32, data.length - 16);
+    key = deriveBackupKey(secret, salt);
+  } else if (magic === 'CBK1') {
+    if (data.length < 32) throw new Error('Encrypted backup header is invalid or truncated.');
+    iv = data.subarray(4, 16);
+    authTag = data.subarray(data.length - 16);
+    ciphertext = data.subarray(16, data.length - 16);
+    key = deriveBackupKey(secret);
+  } else {
     throw new Error('Encrypted backup header is invalid or unsupported.');
   }
-  const iv = data.subarray(4, 16);
-  const authTag = data.subarray(data.length - 16);
-  const ciphertext = data.subarray(16, data.length - 16);
-  const decipher = crypto.createDecipheriv('aes-256-gcm', deriveBackupKey(secret), iv);
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
   decipher.setAuthTag(authTag);
   const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
   fs.writeFileSync(targetZipPath, plaintext, { flag: 'wx' });
@@ -63,9 +78,16 @@ function main() {
     }
 
     if (process.platform === 'win32') {
-      execFileSync('powershell', ['-NoProfile', '-Command', `Expand-Archive -LiteralPath '${zipPath.replace(/'/g, "''")}' -DestinationPath '${outDir.replace(/'/g, "''")}' -Force`], { stdio: 'inherit' });
+      execFileSync(
+        'powershell',
+        ['-NoProfile', '-Command', 'Expand-Archive -LiteralPath $env:CLINIC_ZIP_PATH -DestinationPath $env:CLINIC_OUT_DIR -Force'],
+        {
+          stdio: 'inherit',
+          env: { ...process.env, CLINIC_ZIP_PATH: zipPath, CLINIC_OUT_DIR: outDir },
+        },
+      );
     } else {
-      execFileSync('unzip', ['-o', zipPath, '-d', outDir], { stdio: 'inherit' });
+      execFileSync('unzip', ['-o', '--', zipPath, '-d', outDir], { stdio: 'inherit' });
     }
 
     const dbPath = path.join(outDir, 'clinic.db');
@@ -73,16 +95,21 @@ function main() {
       throw new Error('Archive does not contain clinic.db.');
     }
 
-    const db = new Database(dbPath, { readonly: true });
+    const db = new Database(dbPath);
     try {
       const integrity = db.pragma('integrity_check', { simple: true });
       if (integrity !== 'ok') throw new Error(`integrity_check failed: ${integrity}`);
+      const hasSessions = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='auth_sessions'").get();
+      if (hasSessions) {
+        db.prepare("UPDATE auth_sessions SET revoked_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE revoked_at IS NULL").run();
+      }
     } finally {
       db.close();
     }
 
     console.log(`[Restore] Verified and extracted to: ${outDir}`);
-    console.log('[Restore] Stop the server, back up the current data/clinic.db & uploads/, then move the restored files into place.');
+    console.log('[Restore] Active auth_sessions in the staged database have been revoked.');
+    console.log('[Restore] Stop the server, back up the current data/clinic.db & uploads/, rotate JWT_SECRET if needed, reapply any post-snapshot account deactivations/password resets, then move the restored files into place.');
   } finally {
     if (tempZip && fs.existsSync(tempZip)) fs.unlinkSync(tempZip);
   }

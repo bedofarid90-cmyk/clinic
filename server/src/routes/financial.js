@@ -103,16 +103,26 @@ router.post('/record', requireRole('receptionist'), requireActiveSubscription, [
       if (!patient) return res.status(404).json({ success: false, message: 'Patient not found in this clinic.' });
     }
 
+    let effectivePatientId = patient_id || null;
+    let effectiveAppointmentId = appointment_id || null;
+
     if (visit_id) {
       const visit = db.prepare('SELECT patient_id, appointment_id FROM visits WHERE id = ? AND clinic_id = ?').get(visit_id, req.clinicId);
-      if (!visit || (patient_id && String(visit.patient_id) !== String(patient_id))) return res.status(422).json({ success: false, message: 'Visit must belong to the selected patient and clinic.' });
-      if (appointment_id && visit.appointment_id && String(visit.appointment_id) !== String(appointment_id)) {
+      if (!visit || (effectivePatientId && String(visit.patient_id) !== String(effectivePatientId))) {
+        return res.status(422).json({ success: false, message: 'Visit must belong to the selected patient and clinic.' });
+      }
+      if (!effectivePatientId && visit.patient_id) effectivePatientId = visit.patient_id;
+      if (effectiveAppointmentId && visit.appointment_id && String(visit.appointment_id) !== String(effectiveAppointmentId)) {
         return res.status(422).json({ success: false, message: 'Visit does not match the selected appointment.' });
       }
+      if (!effectiveAppointmentId && visit.appointment_id) effectiveAppointmentId = visit.appointment_id;
     }
-    if (appointment_id) {
-      const appointment = db.prepare('SELECT patient_id, status FROM appointments WHERE id = ? AND clinic_id = ?').get(appointment_id, req.clinicId);
-      if (!appointment || (patient_id && String(appointment.patient_id) !== String(patient_id))) return res.status(422).json({ success: false, message: 'Appointment must belong to the selected patient and clinic.' });
+    if (effectiveAppointmentId) {
+      const appointment = db.prepare('SELECT patient_id, status FROM appointments WHERE id = ? AND clinic_id = ?').get(effectiveAppointmentId, req.clinicId);
+      if (!appointment || (effectivePatientId && String(appointment.patient_id) !== String(effectivePatientId))) {
+        return res.status(422).json({ success: false, message: 'Appointment must belong to the selected patient and clinic.' });
+      }
+      if (!effectivePatientId && appointment.patient_id) effectivePatientId = appointment.patient_id;
       if (!refund && appointment.status === 'cancelled') {
         return res.status(422).json({ success: false, message: 'Cannot record a payment against a cancelled appointment.' });
       }
@@ -131,7 +141,7 @@ router.post('/record', requireRole('receptionist'), requireActiveSubscription, [
         if (toMinorUnits(refund_amount) > remainingMinor) {
           const err = new Error('Refund exceeds the remaining refundable amount.'); err.statusCode = 422; throw err;
         }
-      } else if (appointment_id) {
+      } else if (effectiveAppointmentId) {
         const paid = db.prepare(`
           SELECT COALESCE(SUM(payment.amount - COALESCE(refunds.refunded_amount, 0)), 0) AS amount
           FROM financial_records payment
@@ -141,8 +151,8 @@ router.post('/record', requireRole('receptionist'), requireActiveSubscription, [
             GROUP BY refund_of_id
           ) refunds ON refunds.refund_of_id = payment.id
           WHERE payment.clinic_id = ? AND payment.appointment_id = ? AND payment.is_refund = 0
-        `).get(req.clinicId, req.clinicId, appointment_id).amount;
-        const appointment = db.prepare('SELECT service_fee, status FROM appointments WHERE id = ? AND clinic_id = ?').get(appointment_id, req.clinicId);
+        `).get(req.clinicId, req.clinicId, effectiveAppointmentId).amount;
+        const appointment = db.prepare('SELECT service_fee, status FROM appointments WHERE id = ? AND clinic_id = ?').get(effectiveAppointmentId, req.clinicId);
         if (!appointment || appointment.status === 'cancelled') {
           const err = new Error('Cannot record a payment against a cancelled appointment.'); err.statusCode = 422; throw err;
         }
@@ -154,8 +164,8 @@ router.post('/record', requireRole('receptionist'), requireActiveSubscription, [
       return insertRecord.run(
       req.clinicId,
       refund ? (visit_id || req.originalPayment.visit_id || null) : (visit_id || null),
-      patient_id || null,
-      refund ? (appointment_id || req.originalPayment.appointment_id || null) : (appointment_id || null),
+      effectivePatientId,
+      refund ? (effectiveAppointmentId || req.originalPayment.appointment_id || null) : effectiveAppointmentId,
       refund ? req.originalPayment.service_type : service_type,
       refund ? 0 : amount, refund ? req.originalPayment.payment_method : payment_method,
       refund ? 1 : 0, refund ? Number(refund_amount) : 0, refund_reason || null, refund ? refund_of_id : null, notes || null,

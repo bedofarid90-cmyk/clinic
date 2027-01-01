@@ -321,6 +321,13 @@ router.patch('/clinics/:id', [param('id').isInt().toInt()], (req, res, next) => 
         req.params.id
       );
 
+      const effectiveStatus = recordPayment ? 'active' : (subscription_status || clinic.subscription_status);
+      const effectiveActive = recordPayment ? 1 : (is_active !== undefined ? (is_active ? 1 : 0) : clinic.is_active);
+      if (effectiveActive === 0 || ['suspended', 'cancelled'].includes(effectiveStatus)) {
+        db.prepare(`UPDATE auth_sessions SET revoked_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE clinic_id = ? AND revoked_at IS NULL`)
+          .run(clinic.id);
+      }
+
       if (recordPayment) {
         db.prepare(`
           INSERT INTO subscription_invoices (

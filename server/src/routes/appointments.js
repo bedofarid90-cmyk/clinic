@@ -375,6 +375,30 @@ router.put('/:id/status', requireActiveSubscription, [
       return res.status(403).json({ success: false, message: 'Your role cannot perform this appointment status transition.' });
     }
 
+    if (['in_triage', 'ready_for_doctor'].includes(newStatus) && ['assistant_doctor', 'receptionist'].includes(req.user.role)) {
+      const clinicRow = db.prepare('SELECT triage_settings_json FROM clinics WHERE id = ?').get(req.clinicId);
+      let settings = {};
+      try { settings = JSON.parse(clinicRow?.triage_settings_json || '{}'); } catch { settings = {}; }
+      const allowedUserIds = Array.isArray(settings.allowed_user_ids) ? settings.allowed_user_ids.map(Number) : null;
+      const isAllowed = allowedUserIds !== null
+        ? allowedUserIds.includes(Number(req.user.id))
+        : (req.user.role === 'assistant_doctor' || settings.reception_can_perform === true);
+      if (!isAllowed) {
+        return res.status(403).json({ success: false, message: 'Your clinic administrator has not assigned initial-examination access to your account.' });
+      }
+      const linkedVisit = db.prepare('SELECT id, triage_lock_user_id, triage_lock_expires_at FROM visits WHERE appointment_id = ? AND clinic_id = ?').get(apptId, req.clinicId);
+      if (linkedVisit) {
+        const lockExpiresAt = Date.parse(linkedVisit.triage_lock_expires_at || '');
+        if (Number.isFinite(lockExpiresAt) && lockExpiresAt > Date.now() && Number(linkedVisit.triage_lock_user_id) !== Number(req.user.id)) {
+          return res.status(409).json({
+            success: false,
+            code: 'TRIAGE_LOCKED',
+            message: 'This visit is currently being edited by another clinic user. Try again after they finish.',
+          });
+        }
+      }
+    }
+
     const today = clinicDate(db, req.clinicId);
 
     db.transaction(() => {

@@ -24,6 +24,12 @@ const {
   checkPlanLimit,
   auditLog,
 } = require('../middleware/auth');
+const { createRateLimit } = require('../middleware/rateLimit');
+const staffPasswordRateLimit = createRateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 20,
+  message: 'Too many password update attempts. Try again in 15 minutes.',
+});
 const { normalizeFeatures, parseFeatures } = require('../utils/clinicFeatures');
 const { canonicalAssistantLabName, DEFAULT_ASSISTANT_LAB_TESTS, parseAssistantLabTests } = require('../utils/assistantLabTests');
 const { resolveUploadPaths, resolveSafePath } = require('../utils/uploadPaths');
@@ -80,8 +86,10 @@ function pruneUserFromClinicAllowLists(db, clinicId, userId) {
     const rawTriage = JSON.parse(clinic.triage_settings_json || 'null');
     if (rawTriage && typeof rawTriage === 'object' && Array.isArray(rawTriage.allowed_user_ids)) {
       const nextAllowed = rawTriage.allowed_user_ids.map(Number).filter((id) => Number.isSafeInteger(id) && id > 0 && id !== numericUserId);
-      if (nextAllowed.length !== rawTriage.allowed_user_ids.length) {
-        nextTriageJson = JSON.stringify({ ...rawTriage, allowed_user_ids: nextAllowed });
+      const activeReceptionists = new Set(db.prepare(`SELECT id FROM users WHERE clinic_id = ? AND role = 'receptionist' AND is_active = 1`).all(clinicId).map((row) => row.id));
+      const nextReceptionFlag = nextAllowed.some((id) => activeReceptionists.has(id));
+      if (nextAllowed.length !== rawTriage.allowed_user_ids.length || rawTriage.reception_can_perform !== nextReceptionFlag) {
+        nextTriageJson = JSON.stringify({ ...rawTriage, allowed_user_ids: nextAllowed, reception_can_perform: nextReceptionFlag });
         triageChanged = true;
       }
     }
@@ -99,7 +107,14 @@ function pruneUserFromClinicAllowLists(db, clinicId, userId) {
 const TEMPLATE_ROOT = resolveUploadPaths().templatesDir;
 const templateUpload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 12 * 1024 * 1024, files: 1, fields: 5 },
+  limits: {
+    fileSize: 12 * 1024 * 1024,
+    files: 1,
+    fields: 0,
+    parts: 1,
+    fieldSize: 0,
+    fieldNameSize: 32,
+  },
   fileFilter: (_req, file, cb) => {
     if (['image/jpeg', 'image/png', 'image/webp'].includes(file.mimetype)) return cb(null, true);
     const error = new Error('Template must be a JPG, PNG, or WEBP image.');
@@ -148,7 +163,14 @@ router.get('/templates/:kind', requireRole('main_doctor', 'assistant_doctor'), r
   } catch (err) { next(err); }
 });
 
-router.put('/templates/:kind', requireRole('main_doctor'), requireClinicOwner, requireActiveSubscription, requirePlanFeature('clinic_printing'), templateUpload.single('file'), (req, res, next) => {
+function validateTemplateKindParam(req, res, next) {
+  if (!getTemplateField(req.params.kind)) {
+    return res.status(404).json({ success: false, message: 'Template type is invalid.' });
+  }
+  return next();
+}
+
+router.put('/templates/:kind', requireRole('main_doctor'), requireClinicOwner, requireActiveSubscription, requirePlanFeature('clinic_printing'), validateTemplateKindParam, templateUpload.single('file'), (req, res, next) => {
   try {
     const field = getTemplateField(req.params.kind);
     if (!field) return res.status(404).json({ success: false, message: 'Template type is invalid.' });
@@ -156,6 +178,22 @@ router.put('/templates/:kind', requireRole('main_doctor'), requireClinicOwner, r
     if (!validImageSignature(req.file.buffer, req.file.mimetype)) return res.status(415).json({ success: false, message: 'The image content does not match its file type.' });
 
     const db = getDb();
+    const liveClinic = db.prepare(`
+      SELECT c.is_active, c.subscription_status, c.trial_ends_at, c.current_period_end,
+             sp.feature_flags_json AS plan_feature_flags_json
+      FROM clinics c
+      LEFT JOIN subscription_plans sp ON sp.id = c.plan_id
+      WHERE c.id = ?
+    `).get(req.clinicId);
+    if (!liveClinic || !liveClinic.is_active) {
+      return res.status(403).json({ success: false, code: 'CLINIC_SUSPENDED', message: 'This clinic account is suspended or inactive.' });
+    }
+    if (['suspended', 'cancelled', 'past_due'].includes(liveClinic.subscription_status)) {
+      return res.status(402).json({ success: false, code: 'SUBSCRIPTION_INACTIVE', message: `Your clinic subscription is ${liveClinic.subscription_status}. Please renew your plan in Billing.` });
+    }
+    if (!parseFeatures(liveClinic.plan_feature_flags_json).includes('clinic_printing')) {
+      return res.status(403).json({ success: false, code: 'PLAN_FEATURE_NOT_INCLUDED', message: 'This feature is not included in the clinic subscription plan.' });
+    }
     const clinic = db.prepare(`SELECT ${field} AS template_path FROM clinics WHERE id = ?`).get(req.clinicId);
     const extension = req.file.mimetype === 'image/png' ? '.png' : req.file.mimetype === 'image/webp' ? '.webp' : '.jpg';
     const clinicDir = path.join(TEMPLATE_ROOT, `clinic_${req.clinicId}`);
@@ -230,6 +268,22 @@ router.delete('/templates/:kind', requireRole('main_doctor'), requireClinicOwner
     const field = getTemplateField(req.params.kind);
     if (!field) return res.status(404).json({ success: false, message: 'Template type is invalid.' });
     const db = getDb();
+    const liveClinic = db.prepare(`
+      SELECT c.is_active, c.subscription_status, c.trial_ends_at, c.current_period_end,
+             sp.feature_flags_json AS plan_feature_flags_json
+      FROM clinics c
+      LEFT JOIN subscription_plans sp ON sp.id = c.plan_id
+      WHERE c.id = ?
+    `).get(req.clinicId);
+    if (!liveClinic || !liveClinic.is_active) {
+      return res.status(403).json({ success: false, code: 'CLINIC_SUSPENDED', message: 'This clinic account is suspended or inactive.' });
+    }
+    if (['suspended', 'cancelled', 'past_due'].includes(liveClinic.subscription_status)) {
+      return res.status(402).json({ success: false, code: 'SUBSCRIPTION_INACTIVE', message: `Your clinic subscription is ${liveClinic.subscription_status}. Please renew your plan in Billing.` });
+    }
+    if (!parseFeatures(liveClinic.plan_feature_flags_json).includes('clinic_printing')) {
+      return res.status(403).json({ success: false, code: 'PLAN_FEATURE_NOT_INCLUDED', message: 'This feature is not included in the clinic subscription plan.' });
+    }
     const clinic = db.prepare(`SELECT ${field} AS template_path FROM clinics WHERE id = ?`).get(req.clinicId);
     const layoutField = getTemplateLayoutField(req.params.kind);
     if (layoutField) db.prepare(`UPDATE clinics SET ${field} = NULL, ${layoutField} = NULL, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?`).run(req.clinicId);
@@ -631,7 +685,26 @@ router.post('/staff', requireRole('main_doctor'), requireClinicOwner, requireAct
 
     const passwordHash = await bcrypt.hash(password, 12);
     const result = db.transaction(() => {
-      const maxUsers = Number(req.user.max_users) || 0;
+      const liveClinic = db.prepare(`
+        SELECT c.max_users, c.is_active, c.subscription_status, c.enabled_features_json,
+               sp.feature_flags_json AS plan_feature_flags_json
+        FROM clinics c
+        LEFT JOIN subscription_plans sp ON sp.id = c.plan_id
+        WHERE c.id = ?
+      `).get(req.clinicId);
+      if (!liveClinic || !liveClinic.is_active) {
+        const suspErr = new Error('This clinic account has been deactivated. Please contact support.');
+        suspErr.statusCode = 403;
+        throw suspErr;
+      }
+      const liveEnabled = parseFeatures(liveClinic.enabled_features_json);
+      const livePlan = parseFeatures(liveClinic.plan_feature_flags_json);
+      if (!liveEnabled.includes('team_management') || !livePlan.includes('team_management')) {
+        const featErr = new Error('This feature is disabled for your clinic. Ask the clinic administrator to enable it.');
+        featErr.statusCode = 403;
+        throw featErr;
+      }
+      const maxUsers = Number(liveClinic.max_users) || 0;
       const activeUsers = db.prepare('SELECT COUNT(*) AS cnt FROM users WHERE clinic_id = ? AND is_active = 1').get(req.clinicId).cnt;
       if (maxUsers > 0 && activeUsers >= maxUsers) {
         const limitErr = new Error(`Staff user limit reached (${activeUsers}/${maxUsers}) for your current plan. Please upgrade to add more team members.`);
@@ -664,7 +737,14 @@ router.post('/staff', requireRole('main_doctor'), requireClinicOwner, requireAct
  * @route PUT /api/v1/clinic/staff/:id
  * @access main_doctor
  */
-router.put('/staff/:id', requireRole('main_doctor'), requireClinicOwner, requireActiveSubscription, requireClinicFeature('team_management'), [param('id').isInt().toInt()], async (req, res, next) => {
+function conditionalStaffPasswordLimit(req, res, next) {
+  if (req.body && req.body.password !== undefined) {
+    return staffPasswordRateLimit(req, res, next);
+  }
+  return next();
+}
+
+router.put('/staff/:id', requireRole('main_doctor'), requireClinicOwner, requireActiveSubscription, requireClinicFeature('team_management'), [param('id').isInt().toInt()], conditionalStaffPasswordLimit, async (req, res, next) => {
   try {
     const errors = validationResult(req);
     if (!errors.isEmpty()) return res.status(400).json({ success: false, errors: errors.array() });
@@ -710,11 +790,55 @@ router.put('/staff/:id', requireRole('main_doctor'), requireClinicOwner, require
     }
 
     const passwordChanged = password !== undefined;
-    const nextRole = role || member.role;
-    const newHash = passwordChanged ? await bcrypt.hash(password, 12) : member.password_hash;
+    const newHash = passwordChanged ? await bcrypt.hash(password, 12) : null;
     db.transaction(() => {
-      if (member.is_active === 0 && activeValue === 1) {
-        const maxUsers = Number(req.user.max_users) || 0;
+      const freshMember = db.prepare('SELECT * FROM users WHERE id = ? AND clinic_id = ?').get(req.params.id, req.clinicId);
+      if (!freshMember) {
+        const notFoundErr = new Error('Staff member not found.');
+        notFoundErr.statusCode = 404;
+        throw notFoundErr;
+      }
+      const freshClinic = db.prepare('SELECT max_users, is_active, subscription_status FROM clinics WHERE id = ?').get(req.clinicId);
+      if (!freshClinic || !freshClinic.is_active) {
+        const suspErr = new Error('This clinic account has been deactivated. Please contact support.');
+        suspErr.statusCode = 403;
+        throw suspErr;
+      }
+      const effectiveActive = is_active === undefined ? freshMember.is_active : (is_active ? 1 : 0);
+      const effectiveRole = role === undefined ? freshMember.role : role;
+      const effectiveUsername = username === undefined ? freshMember.username : username.trim().toLowerCase();
+      const effectiveEmail = email === undefined ? freshMember.email : (email ? email.trim().toLowerCase() : null);
+      const effectiveFullName = full_name === undefined ? freshMember.full_name : full_name.trim();
+      const effectiveHash = passwordChanged ? newHash : freshMember.password_hash;
+
+      if (freshMember.is_owner && (effectiveActive === 0 || (role !== undefined && role !== 'main_doctor'))) {
+        const ownerErr = new Error('The clinic owner cannot be deactivated or changed to another role.');
+        ownerErr.statusCode = 422;
+        throw ownerErr;
+      }
+      if (freshMember.id === req.user.id && effectiveActive === 0) {
+        const selfErr = new Error('You cannot deactivate your own account.');
+        selfErr.statusCode = 422;
+        throw selfErr;
+      }
+      if (effectiveUsername !== freshMember.username) {
+        const dupU = db.prepare('SELECT id FROM users WHERE clinic_id = ? AND LOWER(username) = ? AND id != ?').get(req.clinicId, effectiveUsername, freshMember.id);
+        if (dupU) {
+          const dupErr = new Error('Username already exists in your clinic.');
+          dupErr.statusCode = 409;
+          throw dupErr;
+        }
+      }
+      if (effectiveEmail && effectiveEmail !== freshMember.email) {
+        const dupE = db.prepare('SELECT id FROM users WHERE LOWER(email) = ? AND id != ?').get(effectiveEmail, freshMember.id);
+        if (dupE) {
+          const dupErr = new Error('Email is already used by another account.');
+          dupErr.statusCode = 409;
+          throw dupErr;
+        }
+      }
+      if (freshMember.is_active === 0 && effectiveActive === 1) {
+        const maxUsers = Number(freshClinic.max_users) || 0;
         const activeUsers = db.prepare('SELECT COUNT(*) AS cnt FROM users WHERE clinic_id = ? AND is_active = 1').get(req.clinicId).cnt;
         if (maxUsers > 0 && activeUsers >= maxUsers) {
           const limitErr = new Error(`Staff user limit reached (${activeUsers}/${maxUsers}) for your current plan. Please upgrade to reactivate this account.`);
@@ -725,12 +849,13 @@ router.put('/staff/:id', requireRole('main_doctor'), requireClinicOwner, require
       db.prepare(`
         UPDATE users SET username = ?, email = ?, full_name = ?, role = ?, is_active = ?, password_hash = ?
         WHERE id = ? AND clinic_id = ?
-      `).run(nextUsername, nextEmail, full_name === undefined ? member.full_name : full_name.trim(), nextRole, activeValue, newHash, member.id, req.clinicId);
-      if (passwordChanged || activeValue === 0) {
-        db.prepare(`UPDATE auth_sessions SET revoked_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE user_id = ? AND revoked_at IS NULL`).run(member.id);
+      `).run(effectiveUsername, effectiveEmail, effectiveFullName, effectiveRole, effectiveActive, effectiveHash, freshMember.id, req.clinicId);
+      const identityOrRoleChanged = effectiveRole !== freshMember.role || effectiveUsername !== freshMember.username || effectiveEmail !== freshMember.email;
+      if (passwordChanged || effectiveActive === 0 || identityOrRoleChanged) {
+        db.prepare(`UPDATE auth_sessions SET revoked_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE user_id = ? AND revoked_at IS NULL`).run(freshMember.id);
       }
-      if (activeValue === 0 || !['assistant_doctor', 'receptionist'].includes(nextRole)) {
-        pruneUserFromClinicAllowLists(db, req.clinicId, member.id);
+      if (effectiveActive === 0 || !['assistant_doctor', 'receptionist'].includes(effectiveRole)) {
+        pruneUserFromClinicAllowLists(db, req.clinicId, freshMember.id);
       }
     }).immediate();
 

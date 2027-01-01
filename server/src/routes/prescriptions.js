@@ -273,6 +273,15 @@ router.put('/:id', requireRole('main_doctor'), requireActiveSubscription, [
     const db = getDb();
     const prescription = db.prepare('SELECT * FROM prescriptions WHERE id = ? AND clinic_id = ?').get(req.params.id, req.clinicId);
     if (!prescription) return res.status(404).json({ success: false, message: 'Prescription not found.' });
+    if (Number(prescription.is_printed) === 1) {
+      return res.status(409).json({ success: false, message: 'Printed prescriptions cannot be modified. Issue a new prescription instead.' });
+    }
+    if (prescription.consultation_id) {
+      const consultation = db.prepare('SELECT is_completed FROM consultations WHERE id = ? AND clinic_id = ?').get(prescription.consultation_id, req.clinicId);
+      if (consultation && Number(consultation.is_completed) === 1) {
+        return res.status(409).json({ success: false, message: 'Prescriptions on a completed consultation cannot be modified.' });
+      }
+    }
 
     const { items } = req.body;
     if (!hasOnlyAccessibleDrugs(db, items, req.clinicId)) return res.status(400).json({ success: false, message: 'A prescription medicine is not available to this clinic.' });
@@ -304,7 +313,7 @@ router.put('/:id', requireRole('main_doctor'), requireActiveSubscription, [
  * @route PUT /api/v1/prescriptions/:id/mark-printed
  * @access main_doctor
  */
-router.put('/:id/mark-printed', requireRole('main_doctor'), [param('id').isInt().toInt()], (req, res, next) => {
+router.put('/:id/mark-printed', requireRole('main_doctor'), requireActiveSubscription, [param('id').isInt().toInt()], (req, res, next) => {
   try {
     const errors = validationResult(req);
     if (!errors.isEmpty()) return res.status(400).json({ success: false, errors: errors.array() });

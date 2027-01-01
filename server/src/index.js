@@ -96,8 +96,8 @@ app.use(helmet({
   crossOriginResourcePolicy: { policy: 'cross-origin' },
 }));
 app.use(morgan(process.env.NODE_ENV === 'production' ? 'combined' : 'dev'));
-app.use(express.json({ limit: '10mb' }));
-app.use(express.urlencoded({ extended: true }));
+app.use(express.json({ limit: '10mb', inflate: false }));
+app.use(express.urlencoded({ extended: true, inflate: false }));
 
 // ─────────────────────────────────────────────────────────────
 // API Routes — all prefixed with /api/v1

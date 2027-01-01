@@ -288,7 +288,7 @@ router.post('/', requireRole('receptionist', 'main_doctor'), requireActiveSubscr
 // ---------------------------------------------------------------------------
 // DELETE /api/v1/patients/:id – permanent clinic-scoped patient purge
 // ---------------------------------------------------------------------------
-router.delete('/:id', requireRole('main_doctor', 'assistant_doctor', 'receptionist'), requirePatientDeleteAccess, (req, res, next) => {
+router.delete('/:id', requireActiveSubscription, requireRole('main_doctor', 'assistant_doctor', 'receptionist'), requirePatientDeleteAccess, (req, res, next) => {
   try {
     const patientId = parsePositiveIntId(req.params.id);
     if (!patientId) return next(createValidationError('Invalid patient ID.'));

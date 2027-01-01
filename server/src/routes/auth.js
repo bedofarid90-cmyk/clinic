@@ -112,7 +112,7 @@ router.post('/login', loginRateLimit, async (req, res, next) => {
       delete clinic.plan_feature_flags_json;
     }
 
-    const payload = {
+    const initialPayload = {
       id:        user.id,
       clinic_id: user.clinic_id || null,
       username:  user.username,
@@ -122,16 +122,41 @@ router.post('/login', loginRateLimit, async (req, res, next) => {
       full_name: user.full_name,
     };
 
-    const token = signToken(payload);
+    // Revoke any displaced session token sent on the login request.
+    if (process.env.JWT_SECRET) {
+      const priorTokens = new Set();
+      const authHeader = req.headers['authorization'];
+      if (authHeader && authHeader.startsWith('Bearer ')) {
+        const bearer = authHeader.slice(7).trim();
+        if (bearer) priorTokens.add(bearer);
+      }
+      const priorCookie = getAuthCookie(req);
+      if (priorCookie) priorTokens.add(priorCookie);
+      for (const priorToken of priorTokens) {
+        try {
+          const decoded = jwt.verify(priorToken, process.env.JWT_SECRET, { algorithms: ['HS256'] });
+          if (decoded?.jti && decoded?.id) {
+            db.prepare("UPDATE auth_sessions SET revoked_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE jti = ? AND user_id = ? AND revoked_at IS NULL")
+              .run(decoded.jti, decoded.id);
+          }
+        } catch { /* Ignore invalid or expired displaced tokens. */ }
+      }
+    }
+
+    let payload = initialPayload;
+    const token = signToken(initialPayload, {
+      expectedPasswordHash: user.password_hash,
+      onSigned: (freshPayload) => { payload = freshPayload; },
+    });
     const tokenExpiry = jwtExpirySeconds();
     res.cookie(getAuthCookieName(req), token, { ...authCookieOptions(), maxAge: tokenExpiry * 1000 });
 
     auditLog({
-      clinicId: user.clinic_id || null,
-      userId: user.id,
+      clinicId: payload.clinic_id || null,
+      userId: payload.id,
       action: 'LOGIN',
       entityType: 'users',
-      entityId: user.id,
+      entityId: payload.id,
       details: 'User logged in',
       ipAddress: req.ip,
     });
@@ -153,32 +178,39 @@ router.post('/login', loginRateLimit, async (req, res, next) => {
 // ---------------------------------------------------------------------------
 router.post('/logout', (req, res, next) => {
   try {
-    let token = null;
+    const tokens = new Set();
     const authHeader = req.headers['authorization'];
     if (authHeader && authHeader.startsWith('Bearer ')) {
-      token = authHeader.slice(7).trim();
-    } else {
-      token = getAuthCookie(req);
+      const bearer = authHeader.slice(7).trim();
+      if (bearer) tokens.add(bearer);
     }
+    const cookieToken = getAuthCookie(req);
+    if (cookieToken) tokens.add(cookieToken);
 
-    if (token && process.env.JWT_SECRET) {
-      try {
-        const decoded = jwt.verify(token, process.env.JWT_SECRET, { algorithms: ['HS256'] });
-        if (decoded?.jti && decoded?.id) {
-          getDb().prepare("UPDATE auth_sessions SET revoked_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE jti = ? AND user_id = ? AND revoked_at IS NULL")
-            .run(decoded.jti, decoded.id);
-          auditLog({
-            clinicId: decoded.clinic_id || null,
-            userId: decoded.id,
-            action: 'LOGOUT',
-            entityType: 'users',
-            entityId: decoded.id,
-            details: 'User logged out',
-            ipAddress: req.ip,
-          });
+    if (tokens.size > 0 && process.env.JWT_SECRET) {
+      const auditedUsers = new Set();
+      for (const token of tokens) {
+        try {
+          const decoded = jwt.verify(token, process.env.JWT_SECRET, { algorithms: ['HS256'] });
+          if (decoded?.jti && decoded?.id) {
+            getDb().prepare("UPDATE auth_sessions SET revoked_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE jti = ? AND user_id = ? AND revoked_at IS NULL")
+              .run(decoded.jti, decoded.id);
+            if (!auditedUsers.has(decoded.id)) {
+              auditedUsers.add(decoded.id);
+              auditLog({
+                clinicId: decoded.clinic_id || null,
+                userId: decoded.id,
+                action: 'LOGOUT',
+                entityType: 'users',
+                entityId: decoded.id,
+                details: 'User logged out',
+                ipAddress: req.ip,
+              });
+            }
+          }
+        } catch {
+          // Ignore invalid/expired tokens during logout so the cookie is still cleared.
         }
-      } catch {
-        // Ignore invalid/expired tokens during logout so the cookie is still cleared.
       }
     }
 

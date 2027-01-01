@@ -340,7 +340,7 @@ router.put('/:id', requireRole('main_doctor'), requireActiveSubscription, [
  * @route PUT /api/v1/drugs/:id/favorite
  * @access main_doctor
  */
-router.put('/:id/favorite', requireRole('main_doctor'), [param('id').isInt().toInt()], (req, res, next) => {
+router.put('/:id/favorite', requireActiveSubscription, requireRole('main_doctor'), [param('id').isInt().toInt()], (req, res, next) => {
   try {
     const errors = validationResult(req);
     if (!errors.isEmpty()) return res.status(400).json({ success: false, errors: errors.array() });

@@ -82,17 +82,51 @@ function getAuthCookie(req) {
  * @param {{ id: number, clinic_id?: number|null, username: string, role: string, full_name: string }} payload
  * @returns {string} Signed JWT token.
  */
-function signToken(payload) {
+function signToken(payload, options = {}) {
   const jti = crypto.randomUUID();
-  const token = jwt.sign({ ...payload, jti }, JWT_SECRET, { algorithm: 'HS256', expiresIn: JWT_EXPIRY });
-  const { exp } = jwt.decode(token);
   const db = getDb();
-  db.prepare(`DELETE FROM auth_sessions WHERE expires_at <= ? OR (revoked_at IS NOT NULL AND julianday(revoked_at) < julianday('now', '-30 days'))`)
-    .run(Math.floor(Date.now() / 1000));
-  db.prepare(`
-    INSERT INTO auth_sessions (jti, user_id, clinic_id, expires_at)
-    VALUES (?, ?, ?, ?)
-  `).run(jti, payload.id, payload.clinic_id || null, exp);
+  const token = db.transaction(() => {
+    let effectivePayload = payload;
+    if (options.expectedPasswordHash !== undefined) {
+      const freshUser = db.prepare(`
+        SELECT u.id, u.clinic_id, u.username, u.email, u.password_hash, u.role, u.full_name, u.is_owner, u.is_active,
+               c.is_active AS clinic_is_active
+        FROM users u
+        LEFT JOIN clinics c ON u.clinic_id = c.id
+        WHERE u.id = ?
+      `).get(payload.id);
+      if (!freshUser || !freshUser.is_active || freshUser.password_hash !== options.expectedPasswordHash) {
+        const err = new Error('Invalid credentials.');
+        err.statusCode = 401;
+        throw err;
+      }
+      if (freshUser.role !== 'super_admin' && (!freshUser.clinic_id || !freshUser.clinic_is_active)) {
+        const err = new Error('This clinic account is suspended or inactive.');
+        err.statusCode = 403;
+        err.code = 'CLINIC_SUSPENDED';
+        throw err;
+      }
+      effectivePayload = {
+        id: freshUser.id,
+        clinic_id: freshUser.clinic_id || null,
+        username: freshUser.username,
+        email: freshUser.email || null,
+        role: freshUser.role,
+        is_owner: Boolean(freshUser.is_owner),
+        full_name: freshUser.full_name,
+      };
+    }
+    const signed = jwt.sign({ ...effectivePayload, jti }, JWT_SECRET, { algorithm: 'HS256', expiresIn: JWT_EXPIRY });
+    const { exp } = jwt.decode(signed);
+    db.prepare(`DELETE FROM auth_sessions WHERE expires_at <= ? OR (revoked_at IS NOT NULL AND julianday(revoked_at) < julianday('now', '-30 days'))`)
+      .run(Math.floor(Date.now() / 1000));
+    db.prepare(`
+      INSERT INTO auth_sessions (jti, user_id, clinic_id, expires_at)
+      VALUES (?, ?, ?, ?)
+    `).run(jti, effectivePayload.id, effectivePayload.clinic_id || null, exp);
+    if (options.onSigned) options.onSigned(effectivePayload);
+    return signed;
+  }).immediate();
   return token;
 }
 

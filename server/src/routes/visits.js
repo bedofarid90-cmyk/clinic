@@ -33,10 +33,12 @@ function requireTriageAssignment(req, res, next) {
     let settings = {};
     try { settings = JSON.parse(row?.triage_settings_json || '{}'); } catch { /* Keep reception disabled for malformed or legacy settings. */ }
     const allowedUserIds = Array.isArray(settings.allowed_user_ids) ? settings.allowed_user_ids.map(Number) : null;
-    if (allowedUserIds !== null && allowedUserIds.includes(Number(req.user.id))) return next();
-    if (allowedUserIds === null && req.user.role === 'assistant_doctor') return next();
-    // Backward compatibility for clinics configured before reception accounts were
-    // part of the unified allow-list.
+    if (allowedUserIds !== null) {
+      if (allowedUserIds.includes(Number(req.user.id))) return next();
+      return res.status(403).json({ success: false, message: 'Your clinic administrator has not assigned initial-examination access to your account.' });
+    }
+    if (req.user.role === 'assistant_doctor') return next();
+    // Backward compatibility only when allowed_user_ids is null (legacy clinics).
     if (req.user.role === 'receptionist' && settings.reception_can_perform === true) return next();
     return res.status(403).json({ success: false, message: 'Your clinic administrator has not assigned initial-examination access to your account.' });
   } catch (err) { return next(err); }
@@ -48,7 +50,11 @@ function requireReceptionInitialExamEnabled(req, res, next) {
     const row = getDb().prepare('SELECT triage_settings_json FROM clinics WHERE id = ?').get(req.clinicId);
     const settings = JSON.parse(row?.triage_settings_json || '{}');
     const allowedUserIds = Array.isArray(settings.allowed_user_ids) ? settings.allowed_user_ids.map(Number) : null;
-    if ((allowedUserIds !== null && allowedUserIds.includes(Number(req.user.id))) || settings.reception_can_perform === true) return next();
+    if (allowedUserIds !== null) {
+      if (allowedUserIds.includes(Number(req.user.id))) return next();
+    } else if (settings.reception_can_perform === true) {
+      return next();
+    }
     return res.status(403).json({ success: false, message: 'The clinic owner has not enabled initial examinations for reception.' });
   } catch (err) { return next(err); }
 }
@@ -206,6 +212,10 @@ router.get('/:id', requireRole('assistant_doctor', 'main_doctor', 'receptionist'
     `).get(req.params.id, req.clinicId);
 
     if (!visit) return res.status(404).json({ success: false, message: 'Visit not found.' });
+
+    if (req.user.role === 'receptionist' && !['checked_in', 'in_triage', 'ready_for_doctor', 'in_consultation'].includes(visit.status)) {
+      return res.status(403).json({ success: false, message: 'Receptionists can only view active initial-examination visits.' });
+    }
 
     const consultation = req.user.role === 'receptionist' ? null : db.prepare(`
       SELECT c.*, u.full_name as doctor_name

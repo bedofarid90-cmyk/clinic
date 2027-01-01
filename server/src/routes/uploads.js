@@ -110,11 +110,84 @@ function resolveStoredUploadPath(filePath) {
   return resolveSafePath(UPLOAD_ROOT, filePath);
 }
 
+const ACTIVE_TRIAGE_STATUSES = new Set(['checked_in', 'in_triage', 'ready_for_doctor', 'in_consultation']);
+
+function isLiveSubscriptionAllowed(clinic) {
+  if (!clinic || !clinic.is_active) return { ok: false, status: 403, code: 'CLINIC_SUSPENDED', message: 'This clinic account is suspended or inactive.' };
+  const s = clinic.subscription_status;
+  if (['suspended', 'cancelled', 'past_due'].includes(s)) {
+    return { ok: false, status: 402, code: 'SUBSCRIPTION_INACTIVE', message: `Your clinic subscription is ${s}. Please renew your plan in Billing.` };
+  }
+  if (s === 'active' && clinic.current_period_end) {
+    const end = new Date(clinic.current_period_end).getTime();
+    if (!Number.isNaN(end) && Date.now() > end) {
+      return { ok: false, status: 402, code: 'SUBSCRIPTION_EXPIRED', message: 'Your subscription period has expired. Please renew to continue.' };
+    }
+  }
+  if (s === 'trialing' && clinic.trial_ends_at) {
+    const end = new Date(clinic.trial_ends_at).getTime();
+    if (!Number.isNaN(end) && Date.now() > end) {
+      return { ok: false, status: 402, code: 'TRIAL_EXPIRED', message: 'Your 14-day free trial has expired. Please upgrade your subscription plan to continue.' };
+    }
+  }
+  return { ok: true };
+}
+
+function parseJsonList(value) {
+  try {
+    const parsed = JSON.parse(value || 'null');
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch { return null; }
+}
+
+function checkAssistantAttachmentPermission(db, req, { visit = null, consultation = null }) {
+  if (req.user.role !== 'assistant_doctor') return null;
+  const clinicRow = db.prepare('SELECT triage_settings_json FROM clinics WHERE id = ?').get(req.clinicId);
+  const settings = parseJsonList(clinicRow?.triage_settings_json) || {};
+  const allowedUserIds = Array.isArray(settings.allowed_user_ids) ? settings.allowed_user_ids.map(Number) : null;
+  if (allowedUserIds !== null && !allowedUserIds.includes(Number(req.user.id))) {
+    return { status: 403, message: 'Your clinic administrator has not assigned initial-examination access to your account.' };
+  }
+  if (Array.isArray(settings.visible_fields) && !settings.visible_fields.includes('attachments')) {
+    return { status: 403, message: 'Attachments are disabled in initial-examination settings for your clinic.' };
+  }
+  if (visit) {
+    if (!ACTIVE_TRIAGE_STATUSES.has(visit.status)) {
+      return { status: 422, message: `Attachments cannot be modified while the visit is ${visit.status}.` };
+    }
+    const lockExpiresAt = Date.parse(visit.triage_lock_expires_at || '');
+    const lockActive = Number.isFinite(lockExpiresAt) && lockExpiresAt > Date.now();
+    if (lockActive && Number(visit.triage_lock_user_id) !== Number(req.user.id)) {
+      return { status: 409, code: 'TRIAGE_LOCKED', message: 'This visit is currently being edited by another clinic user. Try again after they finish.' };
+    }
+  }
+  if (consultation && Number(consultation.is_completed) === 1) {
+    return { status: 422, message: 'Attachments cannot be modified for a completed consultation.' };
+  }
+  return null;
+}
+
 const upload = multer({
   storage,
   fileFilter,
-  limits: { fileSize: 20 * 1024 * 1024, files: 1, fields: 10, fieldSize: 64 * 1024 },
+  limits: {
+    fileSize: 20 * 1024 * 1024,
+    files: 1,
+    fields: 10,
+    parts: 12,
+    fieldSize: 64 * 1024,
+    fieldNameSize: 64,
+    fieldArrayIndexLimit: 10,
+    fieldNestingDepth: 2,
+  },
 });
+
+function parseFeatureList(value) {
+  try {
+    const parsed = JSON.parse(value || '[]');
+    return Array.isArray(parsed) ? parsed : [];
+  } catch { return []; }
+}
 
 /**
  * @route POST /api/v1/uploads/ultrasound
@@ -169,8 +242,6 @@ router.post(
         return res.status(415).json({ success: false, message: 'Unsupported file type.' });
       }
 
-      const limitBytes = Math.max(0, Number(req.user.max_storage_mb || 0)) * 1024 * 1024;
-
       if (!patient_id) {
         safeUnlink(req.file.path);
         return res.status(400).json({ success: false, message: 'patient_id is required.' });
@@ -182,19 +253,29 @@ router.post(
         return res.status(404).json({ success: false, message: 'Patient not found in this clinic.' });
       }
 
+      let visitRow = null;
       if (visit_id) {
-        const visit = db.prepare('SELECT id, patient_id FROM visits WHERE id = ? AND clinic_id = ?').get(visit_id, req.clinicId);
-        if (!visit || String(visit.patient_id) !== String(patient_id)) {
+        visitRow = db.prepare('SELECT id, patient_id, status, triage_lock_user_id, triage_lock_expires_at FROM visits WHERE id = ? AND clinic_id = ?').get(visit_id, req.clinicId);
+        if (!visitRow || String(visitRow.patient_id) !== String(patient_id)) {
           safeUnlink(req.file.path);
           return res.status(422).json({ success: false, message: 'Visit must belong to the selected patient and clinic.' });
         }
       }
+      let consultationRow = null;
       if (consultation_id) {
-        const consultation = db.prepare('SELECT id, patient_id, visit_id FROM consultations WHERE id = ? AND clinic_id = ?').get(consultation_id, req.clinicId);
-        if (!consultation || String(consultation.patient_id) !== String(patient_id) || (visit_id && String(consultation.visit_id) !== String(visit_id))) {
+        consultationRow = db.prepare('SELECT id, patient_id, visit_id, is_completed FROM consultations WHERE id = ? AND clinic_id = ?').get(consultation_id, req.clinicId);
+        if (!consultationRow || String(consultationRow.patient_id) !== String(patient_id) || (visit_id && String(consultationRow.visit_id) !== String(visit_id))) {
           safeUnlink(req.file.path);
           return res.status(422).json({ success: false, message: 'Consultation must belong to the selected patient and visit.' });
         }
+        if (!visitRow && consultationRow.visit_id) {
+          visitRow = db.prepare('SELECT id, patient_id, status, triage_lock_user_id, triage_lock_expires_at FROM visits WHERE id = ? AND clinic_id = ?').get(consultationRow.visit_id, req.clinicId);
+        }
+      }
+      const permErr = checkAssistantAttachmentPermission(db, req, { visit: visitRow, consultation: consultationRow });
+      if (permErr) {
+        safeUnlink(req.file.path);
+        return res.status(permErr.status).json({ success: false, ...(permErr.code ? { code: permErr.code } : {}), message: permErr.message });
       }
 
       const finalFilename = `${uuidv4()}${safeExt}`;
@@ -211,8 +292,32 @@ router.post(
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       const result = db.transaction(() => {
+        const liveClinic = db.prepare(`
+          SELECT c.is_active, c.subscription_status, c.trial_ends_at, c.current_period_end,
+                 c.max_storage_mb, c.enabled_features_json,
+                 sp.feature_flags_json AS plan_feature_flags_json
+          FROM clinics c
+          LEFT JOIN subscription_plans sp ON sp.id = c.plan_id
+          WHERE c.id = ?
+        `).get(req.clinicId);
+        const subCheck = isLiveSubscriptionAllowed(liveClinic);
+        if (!subCheck.ok) {
+          const error = new Error(subCheck.message);
+          error.statusCode = subCheck.status;
+          error.code = subCheck.code;
+          throw error;
+        }
+        const liveEnabled = parseFeatureList(liveClinic.enabled_features_json);
+        const livePlan = parseFeatureList(liveClinic.plan_feature_flags_json);
+        if (!liveEnabled.includes('uploads') || !livePlan.includes('uploads')) {
+          const error = new Error('This feature is disabled for your clinic. Ask the clinic administrator to enable it.');
+          error.statusCode = 403;
+          error.code = 'FEATURE_DISABLED';
+          throw error;
+        }
+        const liveLimitBytes = Math.max(0, Number(liveClinic.max_storage_mb || 0)) * 1024 * 1024;
         const usedBytes = db.prepare('SELECT COALESCE(SUM(file_size),0) AS total FROM ultrasound_attachments WHERE clinic_id = ?').get(req.clinicId).total;
-        if (limitBytes > 0 && usedBytes + req.file.size > limitBytes) {
+        if (liveLimitBytes > 0 && usedBytes + req.file.size > liveLimitBytes) {
           const error = new Error('Upload exceeds the remaining clinic storage quota.');
           error.statusCode = 402;
           throw error;
@@ -309,6 +414,18 @@ router.delete(
 
       if (req.user.role === 'assistant_doctor' && Number(attachment.uploaded_by) !== Number(req.user.id)) {
         return res.status(403).json({ success: false, message: 'You can remove only files uploaded by your account.' });
+      }
+      if (req.user.role === 'assistant_doctor') {
+        const visitRow = attachment.visit_id
+          ? db.prepare('SELECT id, status, triage_lock_user_id, triage_lock_expires_at FROM visits WHERE id = ? AND clinic_id = ?').get(attachment.visit_id, req.clinicId)
+          : null;
+        const consultationRow = attachment.consultation_id
+          ? db.prepare('SELECT id, is_completed FROM consultations WHERE id = ? AND clinic_id = ?').get(attachment.consultation_id, req.clinicId)
+          : null;
+        const permErr = checkAssistantAttachmentPermission(db, req, { visit: visitRow, consultation: consultationRow });
+        if (permErr) {
+          return res.status(permErr.status).json({ success: false, ...(permErr.code ? { code: permErr.code } : {}), message: permErr.message });
+        }
       }
 
       let filePath = resolveStoredUploadPath(attachment.file_path);
